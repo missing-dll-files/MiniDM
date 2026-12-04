@@ -9,6 +9,7 @@ Inicie com:  start_minidm.bat  (ou pythonw app.py)
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -34,7 +35,6 @@ RETRY_DELAY = 5.0               # seg entre retentativas
 UI_INTERVAL = 0.5               # atualizacao da GUI / status
 FLUSH_EVERY = 16 << 20          # fsync a cada 16 MB por parte (integridade)
 TMP_SUFFIX = ".minidm.tmp"      # arquivo final montado em tmp antes de renomear
-
 for d in (DOWNLOAD_DIR, LOG_DIR, STATE_DIR):
     os.makedirs(d, exist_ok=True)
 
@@ -136,6 +136,10 @@ class Download:
         self.ranges = []            # [(start, end)] por parte
         self.state_path = os.path.join(STATE_DIR, f"{did}.json")
         self.stop_flag = threading.Event()
+        self._pause_event = threading.Event()
+        self._pause_event.set()   # set = running; clear = paused
+        self.paused = False
+        self.cancelled = False
         self.assemble_lock = threading.Lock()
         self.thread = threading.Thread(target=self.run, daemon=True, name=f"dl-{did}")
 
@@ -190,8 +194,8 @@ class Download:
                 total, supports_range, cd_name = self._probe()
                 self.total = total
             except _HTTP_ERRORS as e:
-                log(f"[{self.did}] probe falhou ({e!r}); "
-                    f"{'retomando estado salvo' if pending else 'sem informacao de tamanho'}")
+                log(f"[{self.did}] probe failed ({e!r}); "
+                    f"{'resuming saved state' if pending else 'no size info'}")
                 if not pending:
                     raise
 
@@ -201,7 +205,7 @@ class Download:
                 self.state_path = pending["_path"]
                 # re-salva com a URL final atual (tokens renovados se houver)
                 self._save_state()
-                log(f"[{self.did}] retomando: {os.path.basename(self.final_path)} "
+                log(f"[{self.did}] resuming: {os.path.basename(self.final_path)} "
                     f"({self._parts_done()}/{len(self.ranges)} partes)")
             else:
                 filename = safe_name(cd_name or os.path.basename(urlparse(self.url).path))
@@ -216,7 +220,7 @@ class Download:
                 (e - s + 1) for s, e in self.ranges if e is not None) or 0
             set_status(self.did, url=self.url, file=self.final_path,
                        total=real_total,
-                       status="baixando",
+                       status="downloading",
                        parts_total=n_parts, parts_done=self._parts_done(),
                        done_bytes=self._bytes_done(), speed=0)
             log(f"[{self.did}] {os.path.basename(self.final_path)} "
@@ -247,9 +251,11 @@ class Download:
                 set_status(self.did, done_bytes=done, speed=speed,
                            parts_done=parts_done, total=total or 0,
                            parts_detail=self._parts_detail(),
-                           status="finalizando" if parts_done == n_parts else "baixando")
+                           status="finalizing" if parts_done == n_parts else "downloading")
                 if parts_done == n_parts and not any(t.is_alive() for t in threads):
                     break
+            # (pausa: monitor espera tambem)
+            self._pause_event.wait()
 
             # espera os workers terminarem de fato (flush/fecho de arquivos)
             for t in threads:
@@ -261,10 +267,10 @@ class Download:
                     self._assemble()
                     break
                 except _HTTP_ERRORS as e:
-                    log(f"[{self.did}] erro na montagem ({e!r}); tentando de novo em 5s")
+                    log(f"[{self.did}] assemble failed ({e!r}); tentando de novo em 5s")
                     time.sleep(RETRY_DELAY)
         except Exception:
-            set_status(self.did, status="erro")
+            set_status(self.did, status="error")
             log(f"[{self.did}] ERRO:\n{traceback.format_exc()}")
 
     # ---------- helpers de estado ----------
@@ -370,6 +376,9 @@ class Download:
         part = self._chunk_file(i)
         fails = 0
         while not self.stop_flag.is_set():
+            self._pause_event.wait()  # blocks while paused
+            if self.stop_flag.is_set():
+                return
             cur = os.path.getsize(part) if os.path.exists(part) else 0
             if end is not None and cur >= end - start + 1:
                 return  # parte completa
@@ -388,19 +397,19 @@ class Download:
                     if fresh and fresh != self.url:
                         self.url = fresh
                         self._save_state()
-                        log(f"[{self.did}] URL renovada apos {e.code}")
-                set_status(self.did, status=f"parte {i+1}: reconectando "
+                        log(f"[{self.did}] URL refreshed after {e.code}")
+                set_status(self.did, status=f"part {i+1}: reconnecting "
                            f"({fails}x) em {int(RETRY_DELAY)}s")
-                log(f"[{self.did}] parte {i+1} caiu (HTTP {e.code}); retomando "
+                log(f"[{self.did}] part {i+1} dropped (HTTP {e.code}); resuming "
                     f"em {RETRY_DELAY:.0f}s de {cur:,} bytes")
                 time.sleep(RETRY_DELAY)
             except _HTTP_ERRORS as e:
                 if self.stop_flag.is_set():
                     return
                 fails += 1
-                set_status(self.did, status=f"parte {i+1}: reconectando "
+                set_status(self.did, status=f"part {i+1}: reconnecting "
                            f"({fails}x) em {int(RETRY_DELAY)}s")
-                log(f"[{self.did}] parte {i+1} caiu ({e!r}); retomando em {RETRY_DELAY:.0f}s "
+                log(f"[{self.did}] part {i+1} dropped ({e!r}); resuming em {RETRY_DELAY:.0f}s "
                     f"de {cur:,} bytes")
                 time.sleep(RETRY_DELAY)
 
@@ -440,13 +449,13 @@ class Download:
                 p = self._chunk_file(i)
                 actual = os.path.getsize(p) if os.path.exists(p) else -1
                 if actual != expected:
-                    log(f"[{self.did}] parte {i+1} incompleta "
+                    log(f"[{self.did}] part {i+1} incomplete "
                         f"({actual:,}/{expected:,}); aguardando workers")
                     return  # worker ainda escrevendo; monitor chama de novo
 
             tmp = self.final_path + TMP_SUFFIX
             if len(self.ranges) == 1 and self.ranges[0][1] is None:
-                # stream unico: parte 0 e o arquivo inteiro
+                # single stream: part 0 is the whole file
                 if os.path.exists(tmp):
                     os.remove(tmp)
                 os.replace(self._chunk_file(0), tmp)
@@ -471,9 +480,9 @@ class Download:
             # renomeio atomico: o arquivo final so aparece quando esta 100% integro
             os.replace(tmp, self.final_path)
             size = os.path.getsize(self.final_path)
-            set_status(self.did, status="concluído", done_bytes=size, total=size,
+            set_status(self.did, status="completed", done_bytes=size, total=size,
                        speed=0, parts_done=len(self.ranges), percent=100.0)
-            log(f"[{self.did}] CONCLUÍDO: {self.final_path} ({size/1e9:.2f} GB)")
+            log(f"[{self.did}] COMPLETED: {self.final_path} ({size/1e9:.2f} GB)")
             try:
                 os.remove(self.state_path)
             except OSError:
@@ -481,6 +490,51 @@ class Download:
 
     def stop(self):
         self.stop_flag.set()
+
+    # ---------- pausa / retomada / cancelamento ----------
+
+    def pause(self):
+        if self.paused:
+            return
+        self.paused = True
+        set_status(self.did, status="paused", speed=0)
+        log(f"[{self.did}] paused")
+
+    def resume(self):
+        if not self.paused:
+            return
+        self.paused = False
+        self._pause_event.clear()
+        set_status(self.did, status="downloading")
+        log(f"[{self.did}] resumed (pause)")
+
+    def cancel(self, remove_files=True):
+        self.stop_flag.set()
+        self.paused = False
+        self.cancelled = True
+        set_status(self.did, status="cancelled", speed=0)
+        log(f"[{self.did}] cancelled")
+        if remove_files:
+            threading.Thread(target=self._cleanup, daemon=True).start()
+
+    def _cleanup(self):
+        time.sleep(1.0)  # da tempo pros workers notarem o stop
+        try:
+            for i in range(len(self.ranges)):
+                p = self._chunk_file(i)
+                if os.path.exists(p):
+                    os.remove(p)
+            for suf in (TMP_SUFFIX,):
+                p = self.final_path + suf
+                if os.path.exists(p):
+                    os.remove(p)
+            if os.path.exists(self.state_path):
+                os.remove(self.state_path)
+        except OSError as e:
+            log(f"[{self.did}] cleanup: {e!r}")
+        with _lock:
+            _status.pop(self.did, None)
+        log(f"[{self.did}] files removed")
 
 
 # ================= servidor HTTP (API da extensao) =================
@@ -508,32 +562,49 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"ok": False})
 
     def do_POST(self):
-        if self.path != "/add":
-            self._send(404, {"ok": False})
-            return
+        length = int(self.headers.get("Content-Length", 0))
         try:
-            length = int(self.headers.get("Content-Length", 0))
             data = json.loads(self.rfile.read(length) or b"{}")
         except (json.JSONDecodeError, ValueError):
             self._send(400, {"ok": False, "error": "json invalido"})
             return
-        url = (data.get("url") or data.get("finalUrl") or "").strip()
-        if not url.startswith(("http://", "https://")):
-            self._send(400, {"ok": False, "error": "url invalida"})
-            return
-        headers = {}
-        if data.get("referer"):
-            headers["Referer"] = data["referer"]
-        if data.get("cookie"):
-            headers["Cookie"] = data["cookie"]
 
-        did = str(int(time.time() * 1000))
-        dl = Download(did, url, headers)
-        _downloads[did] = dl
-        dl.thread.start()
-        set_status(did, url=url, status="iniciando", done_bytes=0)
-        log(f"[{did}] novo download: {url[:120]}")
-        self._send(200, {"ok": True, "id": did})
+        if self.path == "/add":
+            url = (data.get("url") or data.get("finalUrl") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                self._send(400, {"ok": False, "error": "url invalida"})
+                return
+            headers = {}
+            if data.get("referer"):
+                headers["Referer"] = data["referer"]
+            if data.get("cookie"):
+                headers["Cookie"] = data["cookie"]
+
+            did = str(int(time.time() * 1000))
+            dl = Download(did, url, headers)
+            _downloads[did] = dl
+            dl.thread.start()
+            set_status(did, url=url, status="starting", done_bytes=0)
+            log(f"[{did}] new download: {url[:120]}")
+            self._send(200, {"ok": True, "id": did})
+            return
+
+        did = str(data.get("id", ""))
+        dl = _downloads.get(did)
+        if not dl:
+            self._send(404, {"ok": False, "error": "download nao encontrado"})
+            return
+        if self.path == "/pause":
+            dl.pause()
+            self._send(200, {"ok": True})
+        elif self.path == "/resume":
+            dl.resume()
+            self._send(200, {"ok": True})
+        elif self.path == "/cancel":
+            dl.cancel()
+            self._send(200, {"ok": True})
+        else:
+            self._send(404, {"ok": False})
 
 
 def start_server():
@@ -545,7 +616,7 @@ def start_server():
 
 
 def _resume_pending():
-    """Ao iniciar: ressuscita downloads pendentes salvos em state/ (apos crash/reboot)."""
+    """Ao iniciar: ressuscita downloads pendentes saved to state/ (apos crash/reboot)."""
     try:
         files = os.listdir(STATE_DIR)
     except OSError:
@@ -562,7 +633,7 @@ def _resume_pending():
             if not (url and file_path and ranges):
                 os.remove(path)
                 continue
-            # ja concluido? estado orfao -> limpa
+            # already completed? orphan state -> clean
             if os.path.exists(file_path):
                 os.remove(path)
                 continue
@@ -570,13 +641,13 @@ def _resume_pending():
             dl = Download(did, url, st.get("headers") or {})
             _downloads[did] = dl
             dl.thread.start()
-            set_status(did, url=url, status="retomando", done_bytes=0)
+            set_status(did, url=url, status="resuming", done_bytes=0)
             resumed += 1
-            log(f"[{did}] auto-retomada apos reinicio: {os.path.basename(file_path)}")
+            log(f"[{did}] auto-resumed after restart: {os.path.basename(file_path)}")
         except (OSError, json.JSONDecodeError, KeyError) as e:
-            log(f"estado corrompido {fn}: {e!r}")
+            log(f"corrupt state {fn}: {e!r}")
     if resumed:
-        log(f"{resumed} download(s) pendente(s) retomado(s) automaticamente")
+        log(f"{resumed} pending download(s) resumed automatically")
 
 
 # ================= GUI (tkinter dark) =================
@@ -639,8 +710,13 @@ class App(tk.Tk):
         outer.pack(fill="both", expand=True, padx=24, pady=8)
 
         self.canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0)
+        # scrollbar funcional mas invisivel: estilo sem grip/trough e largura minima
+        style.configure("Invisible.Vertical.TScrollbar", gripcount=0,
+                        background=BG, troughcolor=BG, bordercolor=BG,
+                        arrowcolor=BG, lightcolor=BG, darkcolor=BG)
         self.scrollbar = ttk.Scrollbar(outer, orient="vertical",
-                                       command=self.canvas.yview)
+                                       command=self.canvas.yview,
+                                       style="Invisible.Vertical.TScrollbar")
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
@@ -659,7 +735,7 @@ class App(tk.Tk):
         self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
 
         self.rows = {}  # did -> widgets
-        self.row_added = {}  # did -> timestamp (pra expirar concluidos)
+        self.row_added = {}  # did -> timestamp (to expire completed)
         self.after(500, self.refresh)
 
         self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
@@ -720,8 +796,8 @@ class App(tk.Tk):
             icon_path = os.path.join(BASE_DIR, "icon.png")
             image = Image.open(icon_path)
             menu = pystray.Menu(
-                pystray.MenuItem("Abrir MiniDM", self._tray_show, default=True),
-                pystray.MenuItem("Sair", self._tray_quit),
+                pystray.MenuItem("Open MiniDM", self._tray_show, default=True),
+                pystray.MenuItem("Quit", self._tray_quit),
             )
             self._tray = pystray.Icon("minidm", image, "MiniDM — Download Manager", menu)
             threading.Thread(target=self._tray.run, daemon=True).start()
@@ -763,21 +839,21 @@ class App(tk.Tk):
 
     def refresh(self):
         self.status_lbl.config(
-            text=f"salvando em {DOWNLOAD_DIR}")
+            text=f"saving to {DOWNLOAD_DIR}")
 
         with _lock:
             snap = {k: dict(v) for k, v in _status.items()}
 
-        # expira linhas concluidas apos 20s; remove linhas de downloads que sumiram
+        # expires completed rows after 20s; removes rows of vanished downloads
         now = time.time()
         for did, s in snap.items():
-            if s.get("status") == "concluído":
+            if s.get("status") == "completed":
                 self.row_added.setdefault(did, now)
         for did in list(self.rows):
             s = snap.get(did)
             if s is None:
                 self._remove_row(did)
-            elif s.get("status") == "concluído" and now - self.row_added.get(did, 0) > 20:
+            elif s.get("status") == "completed" and now - self.row_added.get(did, 0) > 20:
                 self._remove_row(did)
                 del snap[did]
 
@@ -809,16 +885,102 @@ class App(tk.Tk):
                         bg=CARD, fg=MUTED, anchor="w")
         info.pack(fill="x", padx=16)
 
+        # actions: pause/resume + cancel/clear
+        actions = tk.Frame(card, bg=CARD)
+        actions.pack(fill="x", padx=16, pady=(8, 0))
+        btn_pause = tk.Button(actions, text="⏸ Pause", font=("Segoe UI", 9),
+                              bg="#1d1d27", fg=FG, activebackground="#26262f",
+                              activeforeground=FG, relief="flat", bd=0,
+                              padx=12, pady=4, cursor="hand2",
+                              command=lambda d=did: self._toggle_pause(d))
+        btn_pause.pack(side="left")
+        btn_cancel = tk.Button(actions, text="✕ Cancel", font=("Segoe UI", 9),
+                               bg="#2a1520", fg="#ff7a95", activebackground="#3a1e2c",
+                               activeforeground="#ff7a95", relief="flat", bd=0,
+                               padx=12, pady=4, cursor="hand2",
+                               command=lambda d=did: self._cancel(d))
+        btn_cancel.pack(side="left", padx=(8, 0))
+        # clear button (only shows on error/cancelled/completed)
+        btn_clear = tk.Button(actions, text="🗑 Clear", font=("Segoe UI", 9),
+                              bg="#23232e", fg=MUTED, activebackground="#2e2e3a",
+                              activeforeground=FG, relief="flat", bd=0,
+                              padx=12, pady=4, cursor="hand2",
+                              command=lambda d=did: self._clear_row(d))
+        btn_clear.pack(side="left", padx=(8, 0))
+        btn_clear.pack_forget()  # escondido por padrao
+
         # container para as linhas das partes (indentadas)
         parts_box = tk.Frame(card, bg=CARD)
         parts_box.pack(fill="x", padx=16, pady=(8, 0))
 
         self.rows[did] = {"card": card, "bar": bar, "info": info,
-                          "badge": badge, "parts_box": parts_box, "parts": {}}
+                          "badge": badge, "parts_box": parts_box, "parts": {},
+                          "btn_pause": btn_pause, "btn_cancel": btn_cancel,
+                          "btn_clear": btn_clear}
         self.row_added[did] = time.time()
 
+    # ---------- acoes dos botoes ----------
+
+    def _api(self, path, did):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}{path}",
+                data=json.dumps({"id": did}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=5).read()
+        except Exception as e:
+            log(f"acao {path} falhou: {e!r}")
+
+    def _ensure_open_button(self, did, w):
+        """Cria (uma vez) o botao 'Show in folder' ativo no card concluido."""
+        if "btn_open" in w and w["btn_open"].winfo_exists():
+            w["btn_open"].pack(side="left", padx=(8, 0))
+            return w["btn_open"]
+        btn = tk.Button(w["card"], text="📂 Show in folder", font=("Segoe UI", 9),
+                        bg="#12251a", fg=GREEN, activebackground="#1a3a28",
+                        activeforeground=GREEN, relief="flat", bd=0,
+                        padx=12, pady=4, cursor="hand2",
+                        command=lambda d=did: self._open_folder(d))
+        btn.pack(side="left", padx=(8, 0), after=w["badge"])
+        return btn
+
+    def _open_folder(self, did):
+        with _lock:
+            f = _status.get(did, {}).get("file")
+        if f and os.path.exists(f):
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(f)])
+
+    def _toggle_pause(self, did):
+        with _lock:
+            st = _status.get(did, {})
+            paused = st.get("paused")
+        self._api("/pause" if not paused else "/resume", did)
+        # atualizacao visual imediata
+        self.after(200, self.refresh_now)
+
+    def _cancel(self, did):
+        self._api("/cancel", did)
+        self.after(300, self.refresh_now)
+
+    def _clear_row(self, did):
+        # clear = cancel (if active) + remove row from UI
+        self._api("/cancel", did)
+        w = self.rows.get(did)
+        if w:
+            w["card"].destroy()
+        self.rows.pop(did, None)
+        self.row_added.pop(did, None)
+        self.after(300, self.refresh_now)
+
+    def refresh_now(self):
+        # forca um refresh imediato (usado apos acoes)
+        self.after_cancel(getattr(self, "_refresh_job", None) or 0)
+        self.refresh()
+
+    # ---------- partes (arvore) ----------
+
     def _update_parts(self, did, detail):
-        """Desenho tipo arvore indentada: cada parte com sua barra, peso e velocidade."""
+        """Indented tree: each part with its own bar, size and speed."""
         w = self.rows.get(did)
         if not w:
             return
@@ -846,7 +1008,7 @@ class App(tk.Tk):
 
                 head = tk.Frame(row, bg="#101018")
                 head.pack(fill="x", padx=10, pady=(4, 0))
-                name = tk.Label(head, text=f"parte {i+1}", font=("Segoe UI", 9, "bold"),
+                name = tk.Label(head, text=f"part {i+1}", font=("Segoe UI", 9, "bold"),
                                 bg="#101018", fg=FG, anchor="w")
                 name.pack(side="left")
                 stat = tk.Label(head, text="", font=("Segoe UI", 8),
@@ -884,18 +1046,28 @@ class App(tk.Tk):
 
         w["bar"].config(value=pct or 0)
 
-        if status == "concluído":
+        if status == "completed":
             w["bar"].config(value=100)
-            w["badge"].config(text="✔ concluído", fg=GREEN)
-            w["info"].config(text=f"{fmt_gb(total)} salvos em {s.get('file', '')}")
+            w["badge"].config(text="✔ completed", fg=GREEN)
+            w["info"].config(text=f"{fmt_gb(total)} saved to {s.get('file', '')}")
+            w["btn_pause"].pack_forget()
+            w["btn_cancel"].pack_forget()
+            w["btn_open"] = self._ensure_open_button(did, w)
             return
 
         if status == "erro":
             w["badge"].config(text="✖ erro", fg="#ff5c7a")
-        elif status == "finalizando":
-            w["badge"].config(text="montando arquivo...", fg=GREEN)
+            w["btn_clear"].pack(side="left", padx=(8, 0))  # show clear
+        elif status == "finalizing":
+            w["badge"].config(text="assembling file...", fg=GREEN)
         else:
-            w["badge"].config(text="baixando", fg=ACCENT)
+            w["badge"].config(text="downloading", fg=ACCENT)
+            w["btn_clear"].pack_forget()
+            # pause button label follows state
+            if s.get("paused"):
+                w["btn_pause"].config(text="▶ Resume")
+            else:
+                w["btn_pause"].config(text="⏸ Pause")
 
         bits = []
         if pct is not None:
@@ -920,6 +1092,15 @@ class App(tk.Tk):
 # ================= main =================
 
 def main():
+    # instancia unica: se ja ha um MiniDM rodando, nao abre outro
+    import ctypes
+    ctypes.windll.kernel32.CreateMutexW.restype = ctypes.c_void_p
+    ctypes.windll.kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "MiniDM_SingleInstance")
+    already = ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    if already or not mutex:
+        log("MiniDM already running - closing duplicate instance")
+        return
     start_server()
     app = App()
     app.mainloop()
