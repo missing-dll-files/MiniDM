@@ -1,170 +1,178 @@
 # MiniDM — Mini Download Manager
 
-Gerenciador de downloads leve, em **Python puro (stdlib + tkinter)**, com:
+A lightweight download manager in **pure Python (stdlib + tkinter)** featuring:
 
-- 🖤 **Interface dark mode** moderna (sem console, janela única)
-- 🧩 **Download em múltiplas partes paralelas** (até 8 conexões simultâneas)
-- 🔁 **Retomada à prova de falhas**: queda de internet, fechar o programa, reinício ou queda de luz — **nunca recomeça do zero**
-- 🛡️ **Integridade garantida**: o arquivo final só aparece quando está 100% íntegro (montagem atômica com `fsync`)
-- 🧲 **Interceptação automática no Chrome**: downloads maiores que 2 GB vão direto pro gerenciador, sem torrent
-- 📊 **Progresso em tempo real**: barra geral + barra, peso e velocidade **individuais de cada parte**
-- 🖥️ **System tray**: minimizar/fechar vai pra bandeja (perto do relógio), abre com o Windows
+- 🖤 **Modern dark-mode UI** (no console, single window)
+- 🧩 **Multi-part parallel downloads** (up to 8 simultaneous connections)
+- 🔁 **Crash-proof resume**: internet drops, app closed, PC reboot or power loss — **never restarts from zero**
+- 🛡️ **Guaranteed integrity**: the final file only appears once it is 100% intact (atomic assembly with `fsync`)
+- 🧲 **Automatic Chrome interception**: downloads over 2 GB go straight to the manager, no torrent needed
+- 📊 **Real-time progress**: overall bar + **individual bar, size and speed for every part**
+- ⏯ **Pause / Resume / Cancel buttons** right on each download card
+- 📂 **"Show in folder"** button once a download completes
+- 🖥️ **System tray**: minimizing/closing goes to the tray (near the clock), starts with Windows
+- 🔒 **Single instance**: launching it twice never spawns a duplicate
 
 ---
 
-## Como funciona
+## How it works
 
 ```
 Chrome (download > 2 GB)
-      │  extensão MiniDM Interceptor intercepta
+      │  MiniDM Interceptor extension intercepts
       ▼
-MiniDM (app.py)  ── GUI tkinter dark + servidor HTTP local :8642
+MiniDM (app.py)  ── dark tkinter GUI + local HTTP server :8642
       │
-      ├── parte 1 ──┐
-      ├── parte 2   │  8 conexões HTTP paralelas (Range requests)
-      ├── ...       │  cada parte salva em .cN.part com fsync a cada 16 MB
-      └── parte 8 ──┘
-      │
-      ▼
-montagem atômica: junta as partes → .tmp → fsync → renomeia p/ final
+      ├── part 1 ──┐
+      ├── part 2   │  8 parallel HTTP connections (Range requests)
+      ├── ...      │  each part saved to .cN.part, fsync every 16 MB
+      └── part 8 ──┘
       │
       ▼
-C:\Users\<voce>\Downloads\arquivo-final.rar   (100% íntegro)
+atomic assembly: merge parts → .tmp → fsync → rename to final
+      │
+      ▼
+C:\Users\<you>\Downloads\final-file.rar   (100% intact)
 ```
 
-### Camadas anti-corrompimento
+### Anti-corruption layers
 
-| Camada | Proteção |
+| Layer | Protection |
 |---|---|
-| `fsync` a cada 16 MB por parte | Se o PC reiniciar, o SO não "perde" bytes que estavam só em memória |
-| Validação por parte | Antes de montar, confere se cada parte tem o tamanho exato do seu Range |
-| Montagem atômica | O final é montado em `.tmp` → `fsync` → **renomeado**. Só existe "arquivo final" quando ele já está íntegro |
-| Partes apagadas por último | Os `.cN.part` só são removidos **depois** do arquivo final confirmado no disco |
-| Auto-retomada ao iniciar | O app varre `state/` no boot e ressuscita sozinho downloads pendentes |
-| Renovação de URL | URLs com token de sessão (gofile etc.) que expiram: o worker re-resolve o redirect para pegar token novo (HTTP 403/410/419/429) |
-| Retry automático | Queda de rede: cada parte reconecta a cada 5s, sempre do último byte |
+| `fsync` every 16 MB per part | If the PC reboots, the OS can't "lose" bytes that were only in memory |
+| Per-part validation | Before assembling, checks every part has the exact size of its Range |
+| Atomic assembly | Final file is built as `.tmp` → `fsync` → **renamed**. A "final file" only exists when it is already intact |
+| Parts deleted last | The `.cN.part` files are removed **after** the final file is confirmed on disk |
+| Auto-resume on startup | The app scans `state/` on boot and revives pending downloads by itself |
+| URL refresh | Session-token URLs (gofile etc.) that expire: workers re-resolve the redirect to get a fresh token (HTTP 403/410/419/429) |
+| Automatic retry | Network drops: each part reconnects every 5s, always from the last byte |
 
 ---
 
-## Instalação
+## Installation
 
-### Requisitos
+### Requirements
 - **Windows 10/11**
-- **Python 3.10+** — [python.org/downloads](https://www.python.org/downloads/) (marque "Add to PATH")
-- Dependências Python (apenas 2, ambas leves):
+- **Python 3.10+** — [python.org/downloads](https://www.python.org/downloads/) (check "Add to PATH")
+- Python dependencies (only 2, both tiny):
 
 ```
 pip install pystray pillow
 ```
 
-### Passos
+### Steps
 
-1. **Clone ou baixe** este repositório;
+1. **Clone or download** this repository;
 
-2. **Instale as dependências**:
+2. **Install dependencies**:
    ```
    pip install pystray pillow
    ```
 
-3. **(Opcional) Ajuste os caminhos** no topo do `app.py` — na maioria dos casos não precisa:
-   - `DOWNLOAD_DIR`: pasta de destino (padrão: `~/Downloads`)
-   - `MAX_PARTS`: conexões paralelas por arquivo (padrão: 8)
-   - `MIN_BYTES_PER_PART`: tamanho mínimo por parte (padrão: 256 MB)
+3. **(Optional) tweak paths** at the top of `app.py` — most people don't need to:
+   - `DOWNLOAD_DIR`: destination folder (default: `~/Downloads`)
+   - `MAX_PARTS`: parallel connections per file (default: 8)
+   - `MIN_BYTES_PER_PART`: minimum size per part (default: 256 MB)
 
-4. **Instale a extensão no Chrome**:
-   - Abra `chrome://extensions`
-   - Ative **Modo do desenvolvedor** (canto superior direito)
-   - **Carregar sem compactação** → selecione a pasta `extension/`
-   - No painel da extensão você pode mudar o limite de 2 GB
+4. **Install the Chrome extension**:
+   - Open `chrome://extensions`
+   - Enable **Developer mode** (top right)
+   - **Load unpacked** → select the `extension/` folder
+   - In the extension panel you can change the 2 GB threshold
 
-5. **Rode com o Windows**: copie/crie um atalho para `app.py` (com `pythonw.exe`)
-   na pasta de inicialização:
+5. **Start with Windows**: copy/create a shortcut to `app.py` (using `pythonw.exe`)
+   in the startup folder:
    - `Win+R` → `shell:startup` → Enter
-   - Crie um atalho apontando para:
+   - Create a shortcut pointing to:
      ```
-     "C:\caminho\do\pythonw.exe" "C:\caminho\do\MiniDM\app.py"
+     "C:\path\to\pythonw.exe" "C:\path\to\MiniDM\app.py"
      ```
 
 ---
 
-## Uso
+## Usage
 
-1. O MiniDM abre com o Windows (ícone na bandeja, perto do relógio);
-2. Baixe qualquer coisa no Chrome normalmente;
-3. Arquivos **maiores que 2 GB** são interceptados automaticamente:
-   - notificação "Interceptado: X GB";
-   - o Chrome cancela o download e o MiniDM assume;
-4. Acompanhe na janela: barra geral, %, peso, velocidade e **as N partes com barra/velocidade individuais**;
-5. Feche/minimize à vontade — fica na bandeja. Se o PC desligar no meio, ao ligar de novo **o download continua sozinho de onde parou**.
+1. MiniDM starts with Windows (tray icon near the clock);
+2. Download anything in Chrome as usual;
+3. Files **larger than 2 GB** are intercepted automatically:
+   - "Intercepted: X GB" notification;
+   - Chrome cancels its download and MiniDM takes over;
+4. Watch the window: overall bar, %, size, speed and **the N parts each with their own bar/speed**;
+5. Pause ⏸ / Resume ▶ / Cancel ✕ any download right from its card;
+6. Completed downloads get a **📂 Show in folder** button;
+7. Close/minimize freely — it lives in the tray. If the PC dies mid-download, next boot **the download continues alone from where it stopped**.
 
-### Configurar limite de interceptação
-Painel da extensão (ícone do MiniDM no Chrome → opções): limite em GB, padrão **2 GB**.
+### Changing the interception threshold
+Extension panel (MiniDM icon in Chrome → options): threshold in GB, default **2 GB**.
 
 ---
 
-## Estrutura do projeto
+## Project layout
 
 ```
 MiniDM/
-├── app.py              # tudo-em-um: downloader multi-parte + servidor + GUI
+├── app.py              # everything-in-one: multi-part downloader + server + GUI
 ├── icon.png / minidm.ico
-├── extension/          # extensão do Chrome (Manifest V3)
+├── extension/          # Chrome extension (Manifest V3)
 │   ├── manifest.json
-│   ├── background.js   # intercepta downloads > limite e envia pro servidor
-│   └── options.html    # painel: limite configurável + progresso
-├── state/              # (gerado) estado de downloads pendentes (JSON)
-├── logs/               # (gerado) minidm.log
-└── start_minidm.bat    # inicializador opcional
+│   ├── background.js   # intercepts downloads over the threshold, posts to the server
+│   └── options.html    # panel: configurable threshold + live progress
+├── state/              # (generated) pending-download state (JSON)
+├── logs/               # (generated) minidm.log
+└── start_minidm.bat    # optional launcher
 ```
 
-### Como cada peça funciona
+### How each piece works
 
 **`app.py`**
-- `Download`: planeja os Ranges (divide o tamanho total em N partes), dispara
-  uma thread por parte, cada uma gravando em `arquivo.cN.part`;
-- `_chunk_stream`: abre conexão com `Range: bytes=X-Y`, lê em chunks de 1 MB,
-  `fsync` a cada 16 MB;
-- `_chunk_worker`: loop de retry — HTTP 403/410/419/429 dispara renovação de URL;
-- `_assemble`: valida tamanhos → junta em `.tmp` → `fsync` → `os.replace` (atômico);
-- `ThreadingHTTPServer` na porta **8642**: recebe a URL da extensão
-  (`POST /add`), expõe progresso (`GET /status`);
-- `App(tk.Tk)`: GUI dark com canvas rolável, cards por download, sub-barras
-  indentadas por parte, ícone na taskbar (AppUserModelID) e tray (pystray).
+- `Download`: plans the Ranges (splits total size into N parts), starts one
+  thread per part, each writing to `file.cN.part`;
+- `_chunk_stream`: opens a connection with `Range: bytes=X-Y`, reads in 1 MB
+  chunks, `fsync` every 16 MB;
+- `_chunk_worker`: retry loop — HTTP 403/410/419/429 triggers URL refresh;
+- `_assemble`: validates sizes → merges into `.tmp` → `fsync` → `os.replace`
+  (atomic);
+- `ThreadingHTTPServer` on port **8642**: receives the extension's URL
+  (`POST /add`), exposes progress (`GET /status`), plus `POST /pause`,
+  `/resume`, `/cancel`;
+- `App(tk.Tk)`: dark GUI with scrollable canvas, per-download cards, indented
+  per-part sub-bars, taskbar icon (AppUserModelID) and tray (pystray).
 
 **`extension/background.js`**
-- Escuta `chrome.downloads.onCreated`, espera o Chrome descobrir o
-  `totalBytes` (até 30 s);
-- Se `totalBytes >= limite` (2 GB padrão): envia `url + cookies + referer`
-  para `http://127.0.0.1:8642/add` e cancela o download do Chrome;
-- Se o MiniDM não estiver rodando, **não cancela** — o Chrome baixa normal
-  (nunca perde o download).
+- Listens to `chrome.downloads.onCreated`, waits for Chrome to discover the
+  `totalBytes` (up to 30 s);
+- If `totalBytes >= threshold` (2 GB default): posts `url + cookies + referer`
+  to `http://127.0.0.1:8642/add` and cancels Chrome's download;
+- If MiniDM isn't running, it **doesn't cancel** — Chrome downloads normally
+  (the download is never lost).
 
 **`state/*.json`**
-- `{url, file, ranges, headers}` por download pendente — é o que permite
-  retomar após reboot sem depender do navegador.
+- `{url, file, ranges, headers}` per pending download — this is what makes
+  reboot-resume possible without depending on the browser.
 
 ---
 
 ## FAQ
 
-**Funciona com qualquer site?**
-Qualquer servidor HTTP que aceite `Range` (praticamente todos: gofile, SteamRIP,
-GOG, GitHub releases, CDNs em geral). Servidor sem suporte a Range baixa em
-conexão única, mas mantém a retomada por stream.
+**Does it work with any site?**
+Any HTTP server that accepts `Range` (almost all of them: gofile, SteamRIP,
+GOG, GitHub releases, CDNs in general). Servers without Range support download
+in a single connection but keep stream-level resume.
 
-**E se o token da URL expirar enquanto baixa (gofile, etc.)?**
-O worker detecta HTTP 403/410/419/429 e re-resolve a URL (segue redirects) para
-pegar um token novo automaticamente.
+**What if the URL token expires mid-download (gofile, etc.)?**
+Workers detect HTTP 403/410/419/429 and re-resolve the URL (following
+redirects) to grab a fresh token automatically.
 
-**Posso pausar?**
-Fechar a janela não cancela nada — pausa de fato só matando o processo, e mesmo
-assim ele retoma ao reabrir. (Botão de pausa/resume está no roadmap.)
+**Can I pause?**
+Yes — the ⏸ Pause button freezes all parts (they finish their current 1 MB
+chunk first, so it takes a couple of seconds). ▶ Resume continues from the
+exact same byte.
 
-**Por que não torrent?**
-Não precisa — funciona com links diretos HTTP/HTTPS de qualquer fonte.
+**Why not torrent?**
+No need — it works with direct HTTP/HTTPS links from any source.
 
 ---
 
-## Licença
+## License
 
-MIT — faça o que quiser, mantenha o aviso de copyright.
+MIT — do whatever you want, just keep the copyright notice.
