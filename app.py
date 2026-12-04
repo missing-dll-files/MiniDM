@@ -1,9 +1,9 @@
 """
 MiniDM - Mini Download Manager
-GUI moderna (dark) + servidor local para a extensao do Chrome.
-Downloads grandes em multiplas partes paralelas, com retomada por parte.
+Modern dark GUI + local server for the Chrome extension.
+Large downloads in parallel multi-parts, with per-part resume.
 
-Inicie com:  start_minidm.bat  (ou pythonw app.py)
+Start with:  start_minidm.bat  (or pythonw app.py)
 """
 
 import json
@@ -29,12 +29,12 @@ DOWNLOAD_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 STATE_DIR = os.path.join(BASE_DIR, "state")
 CHUNK_SIZE = 1 << 20            # 1 MB por leitura
-MAX_PARTS = 8                   # partes paralelas por arquivo
-MIN_BYTES_PER_PART = 256 * 1024 * 1024
+MAX_PARTS = 16                  # parallel parts per file (HTTP cap per server)
+MIN_BYTES_PER_PART = 64 * 1024 * 1024
 RETRY_DELAY = 5.0               # seg entre retentativas
 UI_INTERVAL = 0.5               # atualizacao da GUI / status
-FLUSH_EVERY = 16 << 20          # fsync a cada 16 MB por parte (integridade)
-TMP_SUFFIX = ".minidm.tmp"      # arquivo final montado em tmp antes de renomear
+FLUSH_EVERY = 16 << 20          # fsync every 16 MB per part (integrity)
+TMP_SUFFIX = ".minidm.tmp"      # final file assembled as tmp before renaming
 for d in (DOWNLOAD_DIR, LOG_DIR, STATE_DIR):
     os.makedirs(d, exist_ok=True)
 
@@ -124,7 +124,7 @@ import http.client  # noqa: E402
 _HTTP_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError,
                 OSError, http.client.HTTPException)
 
-# ================= downloader multi-parte =================
+# ================= multi-part downloader =================
 
 class Download:
     def __init__(self, did, url, headers=None):
@@ -133,7 +133,7 @@ class Download:
         self.headers = headers or {}
         self.final_path = None
         self.total = None
-        self.ranges = []            # [(start, end)] por parte
+        self.ranges = []            # [(start, end)] per part
         self.state_path = os.path.join(STATE_DIR, f"{did}.json")
         self.stop_flag = threading.Event()
         self._pause_event = threading.Event()
@@ -143,7 +143,7 @@ class Download:
         self.assemble_lock = threading.Lock()
         self.thread = threading.Thread(target=self.run, daemon=True, name=f"dl-{did}")
 
-    # ---------- sondagem ----------
+    # ---------- probing ----------
 
     def _final_url(self):
         try:
@@ -178,16 +178,16 @@ class Download:
         except _HTTP_ERRORS:
             raise
 
-    # ---------- ciclo principal ----------
+    # ---------- main cycle ----------
 
     def run(self):
         try:
             self.url = self._final_url()
 
-            # retomada entre reinicios: estado anterior com a mesma URL
-            # (feita ANTES da probe: a URL pode ter expirado, mas as partes
-            #  salvas sao o que importa; se a URL nao responder mais,
-            #  tentamos mesmo assim com o que temos)
+            # resume across restarts: previous state with same URL
+            # (done BEFORE probing: URL may have expired, but saved parts
+            #  are what matters; if the URL no longer answers,
+            #  we still try with what we have)
             pending = self._find_pending()
             total, supports_range, cd_name = None, False, None
             try:
@@ -203,10 +203,10 @@ class Download:
                 self.final_path = pending["file"]
                 self.ranges = [tuple(r) for r in pending["ranges"]]
                 self.state_path = pending["_path"]
-                # re-salva com a URL final atual (tokens renovados se houver)
+                # re-save with current final URL (refreshed tokens if any)
                 self._save_state()
                 log(f"[{self.did}] resuming: {os.path.basename(self.final_path)} "
-                    f"({self._parts_done()}/{len(self.ranges)} partes)")
+                    f"({self._parts_done()}/{len(self.ranges)} parts)")
             else:
                 filename = safe_name(cd_name or os.path.basename(urlparse(self.url).path))
                 if not os.path.splitext(filename)[1]:
@@ -224,7 +224,7 @@ class Download:
                        parts_total=n_parts, parts_done=self._parts_done(),
                        done_bytes=self._bytes_done(), speed=0)
             log(f"[{self.did}] {os.path.basename(self.final_path)} "
-                f"({(self.total or 0)/1e9:.2f} GB, {n_parts} partes, "
+                f"({(self.total or 0)/1e9:.2f} GB, {n_parts} parts, "
                 f"range={'sim' if supports_range else 'nao'})")
 
             threads = []
@@ -234,7 +234,7 @@ class Download:
                 t.start()
                 threads.append(t)
 
-            # monitor: atualiza status (geral + por parte) e espera tudo terminar
+            # monitor: updates status (overall + per part) and waits for all parts
             last_done, last_time = self._bytes_done(), time.time()
             while not self.stop_flag.is_set():
                 time.sleep(UI_INTERVAL)
@@ -242,7 +242,7 @@ class Download:
                 now = time.time()
                 dt = max(now - last_time, 1e-6)
                 speed = (done - last_done) / dt
-                # media movel simples pra barra nao tremer
+                # simple moving average so the bar does not jitter
                 with _lock:
                     prev = _status.get(self.did, {}).get("speed", speed)
                 speed = prev * 0.5 + speed * 0.5
@@ -254,14 +254,14 @@ class Download:
                            status="finalizing" if parts_done == n_parts else "downloading")
                 if parts_done == n_parts and not any(t.is_alive() for t in threads):
                     break
-            # (pausa: monitor espera tambem)
+            # (pause: monitor waits too)
             self._pause_event.wait()
 
-            # espera os workers terminarem de fato (flush/fecho de arquivos)
+            # wait for workers to actually finish (flush/file close)
             for t in threads:
                 t.join(timeout=30)
 
-            # monta (com retry: se faltar parte, workers retomam e montamos depois)
+            # assemble (with retry: missing part -> workers resume, then we assemble)
             while not self.stop_flag.is_set():
                 try:
                     self._assemble()
@@ -273,7 +273,7 @@ class Download:
             set_status(self.did, status="error")
             log(f"[{self.did}] ERRO:\n{traceback.format_exc()}")
 
-    # ---------- helpers de estado ----------
+    # ---------- state helpers ----------
 
     def _find_pending(self):
         try:
@@ -286,7 +286,7 @@ class Download:
             try:
                 with open(os.path.join(STATE_DIR, fn), encoding="utf-8") as f:
                     st = json.load(f)
-                # mesmo arquivo alvo basta (URL pode ter mudado de token);
+                # same target file is enough (URL token may have changed);
                 # guarda a URL salva pra usar se a atual falhar
                 if st.get("file") and st.get("ranges"):
                     st["_path"] = os.path.join(STATE_DIR, fn)
@@ -297,7 +297,7 @@ class Download:
 
     def _plan_ranges(self, total, supports_range):
         if not supports_range or not total:
-            return [(0, None)]  # stream unico
+            return [(0, None)]  # single stream
         n = max(1, min(MAX_PARTS, total // MIN_BYTES_PER_PART))
         step = total // n
         ranges = []
@@ -314,7 +314,7 @@ class Download:
     def _chunk_done(self, i):
         start, end = self.ranges[i]
         if end is None:
-            return False  # stream unico: so o fim define
+            return False  # single stream: so o fim define
         expected = end - start + 1
         p = self._chunk_file(i)
         return os.path.exists(p) and os.path.getsize(p) >= expected
@@ -331,7 +331,7 @@ class Download:
         return n
 
     def _parts_detail(self):
-        """Snapshot por parte: bytes, tamanho, velocidade individual."""
+        """Per-part snapshot: bytes, size, individual speed."""
         now = time.time()
         if not hasattr(self, "_part_last"):
             self._part_last = {}  # i -> (time, bytes)
@@ -370,7 +370,7 @@ class Download:
         except OSError:
             pass
 
-    # ---------- worker por parte ----------
+    # ---------- per-part worker ----------
 
     def _chunk_worker(self, i, start, end):
         part = self._chunk_file(i)
@@ -381,11 +381,11 @@ class Download:
                 return
             cur = os.path.getsize(part) if os.path.exists(part) else 0
             if end is not None and cur >= end - start + 1:
-                return  # parte completa
+                return  # part complete
             try:
                 self._chunk_stream(i, part, start, end, cur)
                 if end is None:
-                    return  # stream unico terminou
+                    return  # single stream terminou
             except urllib.error.HTTPError as e:
                 if self.stop_flag.is_set():
                     return
@@ -418,30 +418,35 @@ class Download:
                             range_start=start + cur, range_end=end)
         with urllib.request.urlopen(req, timeout=60) as r:
             if cur and r.getcode() == 200 and end is not None:
-                # servidor ignorou Range: zera a parte e recomeca
+                # server ignored Range: zero the part and restart
                 with open(part, "wb"):
                     pass
                 cur = 0
             with open(part, "ab") as f:
                 while not self.stop_flag.is_set():
+                    # pause mid-stream: blocks here until resumed
+                    if not self._pause_event.wait(timeout=1.0):
+                        continue
+                    if self.stop_flag.is_set():
+                        return
                     chunk = r.read(CHUNK_SIZE)
                     if not chunk:
                         return
                     f.write(chunk)
-                    # flush periodico: se o PC reiniciar, o SO nao perde
-                    # bytes que achavam estarem no disco
+                    # periodic flush: if the PC reboots, the OS does not lose
+                    # bytes believed to be on disk
                     if f.tell() % FLUSH_EVERY < CHUNK_SIZE:
                         f.flush()
                         os.fsync(f.fileno())
 
-    # ---------- montagem final ----------
+    # ---------- final assembly ----------
 
     def _assemble(self):
         with self.assemble_lock:
             if os.path.exists(self.final_path):
                 return  # ja montado
 
-            # validacao: todas as partes precisam ter exatamente o tamanho esperado
+            # validation: every part must have exactly the expected size
             for i, (start, end) in enumerate(self.ranges):
                 if end is None:
                     continue
@@ -470,14 +475,14 @@ class Download:
                                 out.write(b)
                     out.flush()
                     os.fsync(out.fileno())  # garante tudo no disco
-                # limpa as partes de origem so depois do tmp integro no disco
+                # delete source parts only after the tmp is intact on disk
                 for i in range(len(self.ranges)):
                     try:
                         os.remove(self._chunk_file(i))
                     except OSError:
                         pass
 
-            # renomeio atomico: o arquivo final so aparece quando esta 100% integro
+            # atomic rename: final file only appears once 100% intact
             os.replace(tmp, self.final_path)
             size = os.path.getsize(self.final_path)
             set_status(self.did, status="completed", done_bytes=size, total=size,
@@ -491,12 +496,13 @@ class Download:
     def stop(self):
         self.stop_flag.set()
 
-    # ---------- pausa / retomada / cancelamento ----------
+    # ---------- pause / resume / cancel ----------
 
     def pause(self):
         if self.paused:
             return
         self.paused = True
+        self._pause_event.clear()   # workers block on this
         set_status(self.did, status="paused", speed=0)
         log(f"[{self.did}] paused")
 
@@ -504,13 +510,14 @@ class Download:
         if not self.paused:
             return
         self.paused = False
-        self._pause_event.clear()
+        self._pause_event.set()     # workers run again
         set_status(self.did, status="downloading")
-        log(f"[{self.did}] resumed (pause)")
+        log(f"[{self.did}] resumed")
 
     def cancel(self, remove_files=True):
         self.stop_flag.set()
         self.paused = False
+        self._pause_event.set()     # unblock workers so they can exit
         self.cancelled = True
         set_status(self.did, status="cancelled", speed=0)
         log(f"[{self.did}] cancelled")
@@ -518,26 +525,28 @@ class Download:
             threading.Thread(target=self._cleanup, daemon=True).start()
 
     def _cleanup(self):
-        time.sleep(1.0)  # da tempo pros workers notarem o stop
-        try:
-            for i in range(len(self.ranges)):
-                p = self._chunk_file(i)
-                if os.path.exists(p):
-                    os.remove(p)
-            for suf in (TMP_SUFFIX,):
-                p = self.final_path + suf
-                if os.path.exists(p):
-                    os.remove(p)
-            if os.path.exists(self.state_path):
-                os.remove(self.state_path)
-        except OSError as e:
-            log(f"[{self.did}] cleanup: {e!r}")
+        # wait for worker threads to close their file handles, retry on locks
+        for attempt in range(6):
+            time.sleep(2.0)
+            try:
+                for i in range(len(self.ranges)):
+                    p = self._chunk_file(i)
+                    if os.path.exists(p):
+                        os.remove(p)
+                tmp = (self.final_path + TMP_SUFFIX) if self.final_path else None
+                if tmp and os.path.exists(tmp):
+                    os.remove(tmp)
+                if os.path.exists(self.state_path):
+                    os.remove(self.state_path)
+                break
+            except OSError as e:
+                log(f"[{self.did}] cleanup retry {attempt+1}: {e!r}")
         with _lock:
             _status.pop(self.did, None)
         log(f"[{self.did}] files removed")
 
 
-# ================= servidor HTTP (API da extensao) =================
+# ================= HTTP server (extension API) =================
 
 _downloads = {}
 
@@ -650,7 +659,7 @@ def _resume_pending():
         log(f"{resumed} pending download(s) resumed automatically")
 
 
-# ================= GUI (tkinter dark) =================
+# ================= GUI (dark tkinter) =================
 
 BG = "#0b0b0f"
 CARD = "#14141b"
@@ -710,7 +719,7 @@ class App(tk.Tk):
         outer.pack(fill="both", expand=True, padx=24, pady=8)
 
         self.canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0)
-        # scrollbar funcional mas invisivel: estilo sem grip/trough e largura minima
+        # working but invisible scrollbar: style with no grip/trough
         style.configure("Invisible.Vertical.TScrollbar", gripcount=0,
                         background=BG, troughcolor=BG, bordercolor=BG,
                         arrowcolor=BG, lightcolor=BG, darkcolor=BG)
@@ -725,11 +734,11 @@ class App(tk.Tk):
         self._body_win = self.canvas.create_window(
             (0, 0), window=self.body, anchor="nw", tags="body")
 
-        # largura do conteudo acompanha a janela
+        # content width follows the window
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.body.bind("<Configure>", self._on_body_configure)
 
-        # roda do mouse (Windows: 120 por clique; segura Shift p/ horizontal se preciso)
+        # mouse wheel (Windows: 120 per click)
         self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
         self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
         self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
@@ -740,7 +749,7 @@ class App(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
 
-    # ---------- rolagem / layout ----------
+    # ---------- scrolling / layout ----------
 
     def _apply_icon(self):
         """Aplica o icone na janela E na taskbar de forma robusta."""
@@ -775,19 +784,19 @@ class App(tk.Tk):
         self.geometry(f"{w}x{h}+{x}+{y}")
 
     def _on_canvas_configure(self, event):
-        # estica o conteudo pra largura da janela
+        # stretch content to window width
         self.canvas.itemconfigure(self._body_win, width=event.width)
 
     def _on_body_configure(self, event):
-        # atualiza a area rolavel conforme o conteudo cresce/encolhe
+        # update scroll region as content grows/shrinks
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
     def _on_mousewheel(self, event):
-        # so rola se o conteudo for maior que a area visivel
+        # only scroll if content is larger than the visible area
         if self.canvas.winfo_height() < self.canvas.bbox("all")[3]:
             self.canvas.yview_scroll(-1 * (event.delta // 120), "units")
 
-    # ---------- bandeja (system tray) ----------
+    # ---------- tray ----------
 
     def _setup_tray(self):
         try:
@@ -826,7 +835,7 @@ class App(tk.Tk):
         os._exit(0)
 
     def _hide_to_tray(self):
-        self.withdraw()  # some da barra de tarefas; fica so no tray
+        self.withdraw()  # hides from taskbar; stays in tray
 
     def _dark_titlebar(self):
         try:
@@ -900,26 +909,25 @@ class App(tk.Tk):
                                padx=12, pady=4, cursor="hand2",
                                command=lambda d=did: self._cancel(d))
         btn_cancel.pack(side="left", padx=(8, 0))
-        # clear button (only shows on error/cancelled/completed)
-        btn_clear = tk.Button(actions, text="🗑 Clear", font=("Segoe UI", 9),
-                              bg="#23232e", fg=MUTED, activebackground="#2e2e3a",
-                              activeforeground=FG, relief="flat", bd=0,
-                              padx=12, pady=4, cursor="hand2",
-                              command=lambda d=did: self._clear_row(d))
-        btn_clear.pack(side="left", padx=(8, 0))
-        btn_clear.pack_forget()  # escondido por padrao
+        # remove from list (files stay on disk)
+        btn_remove = tk.Button(actions, text="Remove from list", font=("Segoe UI", 9),
+                               bg="#23232e", fg=MUTED, activebackground="#2e2e3a",
+                               activeforeground=FG, relief="flat", bd=0,
+                               padx=12, pady=4, cursor="hand2",
+                               command=lambda d=did: self._remove_from_list(d))
+        btn_remove.pack(side="left", padx=(8, 0))
 
-        # container para as linhas das partes (indentadas)
+        # container for the part rows (indented)
         parts_box = tk.Frame(card, bg=CARD)
         parts_box.pack(fill="x", padx=16, pady=(8, 0))
 
         self.rows[did] = {"card": card, "bar": bar, "info": info,
                           "badge": badge, "parts_box": parts_box, "parts": {},
                           "btn_pause": btn_pause, "btn_cancel": btn_cancel,
-                          "btn_clear": btn_clear}
+                          "btn_remove": btn_remove}
         self.row_added[did] = time.time()
 
-    # ---------- acoes dos botoes ----------
+    # ---------- button actions ----------
 
     def _api(self, path, did):
         try:
@@ -929,10 +937,10 @@ class App(tk.Tk):
                 headers={"Content-Type": "application/json"}, method="POST")
             urllib.request.urlopen(req, timeout=5).read()
         except Exception as e:
-            log(f"acao {path} falhou: {e!r}")
+            log(f"action {path} failed: {e!r}")
 
     def _ensure_open_button(self, did, w):
-        """Cria (uma vez) o botao 'Show in folder' ativo no card concluido."""
+        """Create (once) the active 'Show in folder' button on completed cards."""
         if "btn_open" in w and w["btn_open"].winfo_exists():
             w["btn_open"].pack(side="left", padx=(8, 0))
             return w["btn_open"]
@@ -951,33 +959,34 @@ class App(tk.Tk):
             subprocess.Popen(["explorer", "/select,", os.path.normpath(f)])
 
     def _toggle_pause(self, did):
-        with _lock:
-            st = _status.get(did, {})
-            paused = st.get("paused")
-        self._api("/pause" if not paused else "/resume", did)
-        # atualizacao visual imediata
-        self.after(200, self.refresh_now)
+        # prefer live object state: Download tracks paused reliably
+        dl = _downloads.get(did)
+        paused = getattr(dl, "paused", False)
+        self._api("/resume" if paused else "/pause", did)
+        # flip button label instantly
+        w = self.rows.get(did)
+        if w:
+            w["btn_pause"].config(text="▶ Resume" if not paused else "⏸ Pause")
+        self.after(300, self.refresh_now)
 
     def _cancel(self, did):
         self._api("/cancel", did)
         self.after(300, self.refresh_now)
 
-    def _clear_row(self, did):
-        # clear = cancel (if active) + remove row from UI
-        self._api("/cancel", did)
+    def _remove_from_list(self, did):
+        """Remove only from the UI list; files and state stay on disk."""
         w = self.rows.get(did)
         if w:
             w["card"].destroy()
         self.rows.pop(did, None)
         self.row_added.pop(did, None)
-        self.after(300, self.refresh_now)
 
     def refresh_now(self):
-        # forca um refresh imediato (usado apos acoes)
+        # force immediate refresh (used after actions)
         self.after_cancel(getattr(self, "_refresh_job", None) or 0)
         self.refresh()
 
-    # ---------- partes (arvore) ----------
+    # ---------- parts (tree) ----------
 
     def _update_parts(self, did, detail):
         """Indented tree: each part with its own bar, size and speed."""
@@ -989,13 +998,13 @@ class App(tk.Tk):
 
         n = len(detail)
         if n <= 1:
-            # stream unico: nada a mostrar
+            # single stream: nothing to show
             for child in box.winfo_children():
                 child.destroy()
             w["parts"].clear()
             return
 
-        # (re)cria linhas se mudou o numero de partes
+        # (re)create rows if the number of parts changed
         if len(w["parts"]) != n:
             for child in box.winfo_children():
                 child.destroy()
@@ -1003,7 +1012,7 @@ class App(tk.Tk):
             for i in range(n):
                 row = tk.Frame(box, bg="#101018")
                 row.pack(fill="x", pady=2, padx=(28, 0), ipady=4)
-                # conecto visualmente com uma linha vertical de arvore
+                # visual tree connector line
                 tk.Frame(row, bg=ACCENT, width=2).pack(side="left", fill="y")
 
                 head = tk.Frame(row, bg="#101018")
@@ -1055,19 +1064,16 @@ class App(tk.Tk):
             w["btn_open"] = self._ensure_open_button(did, w)
             return
 
-        if status == "erro":
-            w["badge"].config(text="✖ erro", fg="#ff5c7a")
-            w["btn_clear"].pack(side="left", padx=(8, 0))  # show clear
+        if status == "error":
+            w["badge"].config(text="✖ error", fg="#ff5c7a")
         elif status == "finalizing":
             w["badge"].config(text="assembling file...", fg=GREEN)
+        elif status == "paused":
+            w["badge"].config(text="⏸ paused", fg=MUTED)
+            w["btn_pause"].config(text="▶ Resume")
         else:
             w["badge"].config(text="downloading", fg=ACCENT)
-            w["btn_clear"].pack_forget()
-            # pause button label follows state
-            if s.get("paused"):
-                w["btn_pause"].config(text="▶ Resume")
-            else:
-                w["btn_pause"].config(text="⏸ Pause")
+            w["btn_pause"].config(text="⏸ Pause")
 
         bits = []
         if pct is not None:
@@ -1077,10 +1083,10 @@ class App(tk.Tk):
         if s.get("speed"):
             bits.append(fmt_speed(s["speed"]))
         if parts_total > 1:
-            bits.append(f"{parts_done}/{parts_total} partes")
+            bits.append(f"{parts_done}/{parts_total} parts")
         w["info"].config(text="  ·  ".join(bits))
 
-        # sub-barras por parte (arvore indentada)
+        # per-part sub-bars (indented tree)
         self._update_parts(did, s.get("parts_detail") or [])
 
     def _remove_row(self, did):
