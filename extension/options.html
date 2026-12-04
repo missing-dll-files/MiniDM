@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>MiniDM Interceptor</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 560px; margin: 40px auto; padding: 0 16px; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 20px 24px; margin-bottom: 16px; }
+    h1 { font-size: 20px; } h2 { font-size: 15px; margin-top: 0; }
+    input { width: 90px; padding: 6px 8px; }
+    button { padding: 6px 14px; margin-top: 10px; }
+    .ok { color: #0a7d32; } .err { color: #b3261e; }
+    code { background: #f2f2f2; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>MiniDM Interceptor</h1>
+
+  <div class="card">
+    <h2>Limite de interceptação (GB)</h2>
+    <p>Downloads do Chrome maiores que este tamanho vão para o Mini Download Manager.</p>
+    <label>Tamanho mínimo: <input id="gb" type="number" min="0.1" step="0.1" value="2"> GB</label>
+    <br><button id="save">Salvar</button> <span id="msg"></span>
+  </div>
+
+  <div class="card">
+    <h2>Servidor local</h2>
+    <p>Status: <span id="status">verificando...</span></p>
+    <p>O servidor precisa estar rodando: abra um terminal e execute<br>
+      <code>python C:\Users\LUCAS\DownloadManager\server.py</code></p>
+    <button id="check">Verificar novamente</button>
+  </div>
+
+  <div class="card">
+    <h2>Progresso dos downloads</h2>
+    <div id="progress">—</div>
+    <button id="refresh">Atualizar</button>
+  </div>
+
+<script>
+const KEY = "min_size_gb";
+const gbInput = document.getElementById("gb");
+const msg = document.getElementById("msg");
+
+chrome.storage.local.get(KEY).then(v => { if (v[KEY]) gbInput.value = v[KEY]; });
+
+document.getElementById("save").onclick = () => {
+  const v = parseFloat(gbInput.value) || 2;
+  chrome.storage.local.set({ [KEY]: v });
+  msg.textContent = "salvo ✓";
+  msg.className = "ok";
+  setTimeout(() => (msg.textContent = ""), 2000);
+};
+
+async function check() {
+  const el = document.getElementById("status");
+  try {
+    const r = await fetch("http://127.0.0.1:8642/ping");
+    el.textContent = r.ok ? "✅ rodando" : "❌ erro";
+    el.className = r.ok ? "ok" : "err";
+  } catch {
+    el.textContent = "❌ offline — rode server.py";
+    el.className = "err";
+  }
+}
+
+async function refresh() {
+  const el = document.getElementById("progress");
+  try {
+    const r = await fetch("http://127.0.0.1:8642/status");
+    const data = await r.json();
+    const dls = Object.values(data.downloads || {});
+    if (!dls.length) { el.textContent = "nenhum download ativo"; return; }
+    el.innerHTML = dls.map(d => {
+      const name = (d.file || d.url || "?").split(/[\\/]/).pop();
+      const pct = d.percent != null ? d.percent.toFixed(1) + "%" : "—";
+      const gb = d.total ? (d.total / 1e9).toFixed(2) + " GB" : "";
+      return `<div>📦 <b>${name}</b> — ${pct} ${gb} — ${d.status || ""} ${d.speed_mbps ? "· " + d.speed_mbps + " MB/s" : ""}</div>`;
+    }).join("");
+  } catch {
+    el.textContent = "servidor offline";
+  }
+}
+
+document.getElementById("check").onclick = check;
+document.getElementById("refresh").onclick = refresh;
+check(); refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

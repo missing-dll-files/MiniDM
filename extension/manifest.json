@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "MiniDM Interceptor",
+  "version": "1.0",
+  "description": "Intercepta downloads maiores que 2GB e envia para o Mini Download Manager (com retomada).",
+  "permissions": ["downloads", "cookies", "notifications", "storage"],
+  "host_permissions": ["http://127.0.0.1:8642/*", "http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "icons": { "128": "icon.png" },
+  "options_ui": { "page": "options.html", "open_in_tab": true }
+}

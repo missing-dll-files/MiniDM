@@ -1,0 +1,7 @@
+# gerados em runtime
+logs/
+state/
+__pycache__/
+*.pyc
+*.part
+*.tmp
