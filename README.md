@@ -3,7 +3,7 @@
 A lightweight download manager in **pure Python (stdlib + tkinter)** featuring:
 
 - 🖤 **Modern dark-mode UI** (no console, single window)
-- 🧩 **Multi-part parallel downloads** (up to 8 simultaneous connections)
+- 🧩 **Adaptive multi-connection engine**: dynamic 64 MB blocks, automatically climbing 4 → 8 → 16 → 32 connections for large files and backing off when more connections stop helping (global cap of 48 across all downloads)
 - 🔁 **Crash-proof resume**: internet drops, app closed, PC reboot or power loss — **never restarts from zero**
 - 🛡️ **Guaranteed integrity**: the final file only appears once it is 100% intact (atomic assembly with `fsync`)
 - 🧲 **Automatic Chrome interception**: downloads over 2 GB go straight to the manager, no torrent needed
@@ -23,13 +23,16 @@ Chrome (download > 2 GB)
       ▼
 MiniDM (app.py)  ── dark tkinter GUI + local HTTP server :8642
       │
-      ├── part 1 ──┐
-      ├── part 2   │  8 parallel HTTP connections (Range requests)
-      ├── ...      │  each part saved to .cN.part, fsync every 16 MB
-      └── part 8 ──┘
+      ▼
+engine.py  ── adaptive multi-connection downloader (64 MB dynamic blocks)
+      │
+      ├── block 1 ──┐
+      ├── block 2   │  4 → 8 → 16 → 32 connections (Range requests),
+      ├── ...       │  each block saved to .cN.part, progress saved every 8 s
+      └── block N ──┘
       │
       ▼
-atomic assembly: merge parts → .tmp → fsync → rename to final
+atomic assembly: merge blocks → .tmp → fsync → rename to final
       │
       ▼
 C:\Users\<you>\Downloads\final-file.rar   (100% intact)
@@ -39,13 +42,16 @@ C:\Users\<you>\Downloads\final-file.rar   (100% intact)
 
 | Layer | Protection |
 |---|---|
-| `fsync` every 16 MB per part | If the PC reboots, the OS can't "lose" bytes that were only in memory |
-| Per-part validation | Before assembling, checks every part has the exact size of its Range |
+| Progress journal | Block progress is persisted to `state/` at most every 8 s, so a reboot loses seconds, not gigabytes |
+| Per-block validation | Before assembling, every block is checked for the exact size of its Range |
 | Atomic assembly | Final file is built as `.tmp` → `fsync` → **renamed**. A "final file" only exists when it is already intact |
-| Parts deleted last | The `.cN.part` files are removed **after** the final file is confirmed on disk |
-| Auto-resume on startup | The app scans `state/` on boot and revives pending downloads by itself |
+| Blocks deleted last | The `.cN.part` files are removed **after** the final file is confirmed on disk |
+| Safe state adoption | On startup the app only resumes a state file when URL, size and filename match **and** real `.part` data exists; a claim registry stops two downloads sharing one state |
+| Instant cancel | Cancel deletes its state immediately, refuses later saves and retries file cleanup, so a cancelled download can never come back |
+| Auto-resume on startup | The app scans `state/` on boot and revives genuinely pending downloads by itself |
 | URL refresh | Session-token URLs (gofile etc.) that expire: workers re-resolve the redirect to get a fresh token (HTTP 403/410/419/429) |
-| Automatic retry | Network drops: each part reconnects every 5s, always from the last byte |
+| Range-loss fallback | If a server stops honoring `Range` mid-download, the engine keeps the contiguous bytes already written and finishes via one connection instead of hanging |
+| Automatic retry | Network drops: each block reconnects every 5 s, always from the last byte |
 
 ---
 
@@ -71,8 +77,8 @@ pip install pystray pillow
 
 3. **(Optional) tweak paths** at the top of `app.py` — most people don't need to:
    - `DOWNLOAD_DIR`: destination folder (default: `~/Downloads`)
-   - `MAX_PARTS`: parallel connections per file (default: 8)
-   - `MIN_BYTES_PER_PART`: minimum size per part (default: 256 MB)
+   - `MAX_PARTS` / `MIN_BYTES_PER_PART`: legacy single-download cap (the v2 engine plans its own 64 MB blocks)
+   - `PORT`: local server port (default: 8642)
 
 4. **Install the Chrome extension**:
    - Open `chrome://extensions`
@@ -97,7 +103,7 @@ pip install pystray pillow
 3. Files **larger than 2 GB** are intercepted automatically:
    - "Intercepted: X GB" notification;
    - Chrome cancels its download and MiniDM takes over;
-4. Watch the window: overall bar, %, size, speed and **the N parts each with their own bar/speed**;
+4. Watch the window: overall bar, %, size, speed and **each active block with its own bar/speed**;
 5. Pause ⏸ / Resume ▶ / Cancel ✕ any download right from its card;
 6. Completed downloads get a **📂 Show in folder** button;
 7. Close/minimize freely — it lives in the tray. If the PC dies mid-download, next boot **the download continues alone from where it stopped**.
@@ -111,12 +117,15 @@ Extension panel (MiniDM icon in Chrome → options): threshold in GB, default **
 
 ```
 MiniDM/
-├── app.py              # everything-in-one: multi-part downloader + server + GUI
+├── app.py              # GUI + local HTTP server + Chrome bridge
+├── engine.py           # adaptive multi-connection download engine
 ├── icon.png / minidm.ico
 ├── extension/          # Chrome extension (Manifest V3)
 │   ├── manifest.json
 │   ├── background.js   # intercepts downloads over the threshold, posts to the server
 │   └── options.html    # panel: configurable threshold + live progress
+├── bench.py            # throughput benchmark for the engine
+├── bench_server.py     # local Range-capable server used by the benchmark
 ├── state/              # (generated) pending-download state (JSON)
 ├── logs/               # (generated) minidm.log
 └── start_minidm.bat    # optional launcher
@@ -124,31 +133,41 @@ MiniDM/
 
 ### How each piece works
 
-**`app.py`**
-- `Download`: plans the Ranges (splits total size into N parts), starts one
-  thread per part, each writing to `file.cN.part`;
-- `_chunk_stream`: opens a connection with `Range: bytes=X-Y`, reads in 1 MB
-  chunks, `fsync` every 16 MB;
+**`engine.py`**
+- `Download`: splits the file into dynamic 64 MB blocks (16 MB minimum tail),
+  schedules them onto a worker pool, and owns resume/cancel/state logic;
+- `_adaptive_phase`: for files ≥ 1 GiB, tests 4 → 8 → 16 → 32 connections,
+  climbs while throughput gains ≥ 10%, backs off when it drops below 85% and
+  finishes on the best rung; smaller files use a fixed 16 connections;
+- a process-wide governor caps total connections at 48 across simultaneous
+  downloads and makes new downloads wait for capacity instead of running zero
+  workers;
 - `_chunk_worker`: retry loop — HTTP 403/410/419/429 triggers URL refresh;
-- `_assemble`: validates sizes → merges into `.tmp` → `fsync` → `os.replace`
-  (atomic);
+- `_assemble_loop`: validates sizes → merges into `.tmp` → `fsync` →
+  `os.replace` (atomic).
+
+**`app.py`**
+- `Download(_engine.Download)`: wires the engine into the app's folders/status;
 - `ThreadingHTTPServer` on port **8642**: receives the extension's URL
   (`POST /add`), exposes progress (`GET /status`), plus `POST /pause`,
   `/resume`, `/cancel`;
 - `App(tk.Tk)`: dark GUI with scrollable canvas, per-download cards, indented
-  per-part sub-bars, taskbar icon (AppUserModelID) and tray (pystray).
+  per-block sub-bars (bounded to 24 visible rows), pixel-based wheel scrolling,
+  taskbar icon (AppUserModelID) and tray (pystray).
 
 **`extension/background.js`**
-- Listens to `chrome.downloads.onCreated`, waits for Chrome to discover the
-  `totalBytes` (up to 30 s);
-- If `totalBytes >= threshold` (2 GB default): posts `url + cookies + referer`
-  to `http://127.0.0.1:8642/add` and cancels Chrome's download;
-- If MiniDM isn't running, it **doesn't cancel** — Chrome downloads normally
-  (the download is never lost).
+- Listens to `chrome.downloads.onCreated`, waits for Chrome to report a
+  **stable** `totalBytes` (up to ~30 s);
+- Only intercepts when that stable size is `>= threshold` (2 GB default) and
+  the URL is `http(s)`; posts `url + cookies + referer + size` to
+  `http://127.0.0.1:8642/add` and cancels Chrome's download;
+- If MiniDM isn't running or rejects the download, it **doesn't cancel** —
+  Chrome downloads normally (the download is never lost).
 
 **`state/*.json`**
-- `{url, file, ranges, headers}` per pending download — this is what makes
-  reboot-resume possible without depending on the browser.
+- `{url, file, total, chunks, headers}` per pending download — this is what
+  makes reboot-resume possible without depending on the browser. Only adopted
+  when URL, size and filename match and real `.part` data exists.
 
 ---
 
@@ -164,8 +183,8 @@ Workers detect HTTP 403/410/419/429 and re-resolve the URL (following
 redirects) to grab a fresh token automatically.
 
 **Can I pause?**
-Yes — the ⏸ Pause button freezes all parts (they finish their current 1 MB
-chunk first, so it takes a couple of seconds). ▶ Resume continues from the
+Yes — the ⏸ Pause button freezes all workers (they finish their current read
+buffer first, so it takes a couple of seconds). ▶ Resume continues from the
 exact same byte.
 
 **Why not torrent?**
