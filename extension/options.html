@@ -26,8 +26,8 @@
   <div class="card">
     <h2>Servidor local</h2>
     <p>Status: <span id="status">verificando...</span></p>
-    <p>O servidor precisa estar rodando: abra um terminal e execute<br>
-      <code>python C:\Users\LUCAS\DownloadManager\server.py</code></p>
+    <p>O servidor precisa estar rodando: abra o MiniDM (app.py) ou execute<br>
+      <code>python C:\Users\LUCAS\DownloadManager\app.py</code></p>
     <button id="check">Verificar novamente</button>
   </div>
 
@@ -59,7 +59,7 @@ async function check() {
     el.textContent = r.ok ? "✅ rodando" : "❌ erro";
     el.className = r.ok ? "ok" : "err";
   } catch {
-    el.textContent = "❌ offline — rode server.py";
+    el.textContent = "❌ offline — abra o MiniDM (app.py)";
     el.className = "err";
   }
 }

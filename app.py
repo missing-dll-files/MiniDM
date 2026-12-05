@@ -1,4 +1,4 @@
-"""
+﻿"""
 MiniDM - Mini Download Manager
 Modern dark GUI + local server for the Chrome extension.
 Large downloads in parallel multi-parts, with per-part resume.
@@ -68,6 +68,19 @@ def get_status():
     return snap
 
 
+_id_lock = threading.Lock()
+_last_id = 0
+
+
+def new_download_id():
+    """Monotonic millisecond id (two fast adds can never share an id)."""
+    global _last_id
+    with _id_lock:
+        n = max(int(time.time() * 1000), _last_id + 1)
+        _last_id = n
+        return str(n)
+
+
 def safe_name(name):
     name = unquote(name or "download.bin")
     name = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "download.bin"
@@ -126,7 +139,21 @@ _HTTP_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError,
 
 # ================= multi-part downloader =================
 
-class Download:
+# Maximum Download Performance Engine v2 lives in engine.py:
+# dynamic block scheduling + adaptive connections + strict range checks.
+import engine as _engine  # noqa: E402
+
+
+class Download(_engine.Download):
+    """Compatibility shim: keeps the old constructor signature
+    (did, url, headers) and binds the app directories."""
+
+    def __init__(self, did, url, headers=None, resume_path=None):
+        super().__init__(did, url, headers,
+                         download_dir=DOWNLOAD_DIR, state_dir=STATE_DIR,
+                         resume_path=resume_path)
+
+class DownloadLegacy:
     def __init__(self, did, url, headers=None):
         self.did = did
         self.url = url
@@ -465,9 +492,9 @@ class Download:
                     os.remove(tmp)
                 os.replace(self._chunk_file(0), tmp)
             else:
-                with open(tmp, "wb") as out:
+                with open(tmp, "wb", buffering=4 << 20) as out:
                     for i in range(len(self.ranges)):
-                        with open(self._chunk_file(i), "rb") as f:
+                        with open(self._chunk_file(i), "rb", buffering=4 << 20) as f:
                             while True:
                                 b = f.read(4 << 20)
                                 if not b:
@@ -583,13 +610,28 @@ class Handler(BaseHTTPRequestHandler):
             if not url.startswith(("http://", "https://")):
                 self._send(400, {"ok": False, "error": "url invalida"})
                 return
+
+            # Defense in depth: the extension tells us the size it saw and
+            # the threshold. Never accept a download below that threshold,
+            # even if the extension misjudged something.
+            try:
+                size = int(data.get("size") or 0)
+                min_size = int(data.get("min_size") or 0)
+            except (TypeError, ValueError):
+                size = min_size = 0
+            if size > 0 and min_size > 0 and size < min_size:
+                log(f"ignored {size/1e9:.2f} GB download "
+                    f"(below {min_size/1e9:.2f} GB threshold): {url[:90]}")
+                self._send(409, {"ok": False, "error": "abaixo do limite"})
+                return
+
             headers = {}
             if data.get("referer"):
                 headers["Referer"] = data["referer"]
             if data.get("cookie"):
                 headers["Cookie"] = data["cookie"]
 
-            did = str(int(time.time() * 1000))
+            did = new_download_id()
             dl = Download(did, url, headers)
             _downloads[did] = dl
             dl.thread.start()
@@ -618,10 +660,20 @@ class Handler(BaseHTTPRequestHandler):
 
 def start_server():
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    srv.allow_reuse_address = False  # duas instancias nao podem dividir a porta
     threading.Thread(target=srv.serve_forever, daemon=True, name="http").start()
     log(f"MiniDM ativo em http://127.0.0.1:{PORT} | destino: {DOWNLOAD_DIR}")
     _resume_pending()
     return srv
+
+
+def _state_has_parts(st):
+    """There is real data on disk to resume (not just a leftover JSON)."""
+    file_path = st.get("file")
+    if not file_path:
+        return False
+    n = len(st.get("chunks") or st.get("ranges") or [])
+    return any(os.path.exists(f"{file_path}.c{i}.part") for i in range(n))
 
 
 def _resume_pending():
@@ -638,16 +690,28 @@ def _resume_pending():
         try:
             with open(path, encoding="utf-8") as f:
                 st = json.load(f)
-            url, file_path, ranges = st.get("url"), st.get("file"), st.get("ranges")
-            if not (url and file_path and ranges):
+            url, file_path = st.get("url"), st.get("file")
+            # both engine formats: legacy "ranges" and new "chunks"
+            has_progress = bool(st.get("ranges") or st.get("chunks"))
+            if not (url and file_path and has_progress):
                 os.remove(path)
                 continue
             # already completed? orphan state -> clean
             if os.path.exists(file_path):
                 os.remove(path)
                 continue
-            did = str(int(time.time() * 1000))
-            dl = Download(did, url, st.get("headers") or {})
+            # No .part files = nothing to resume. This is what a canceled
+            # download leaves behind if its JSON survived; reviving it would
+            # restart a huge abandoned file from zero on every launch.
+            if not _state_has_parts(st):
+                log(f"dropping stale state (no partial data): {fn}")
+                os.remove(path)
+                continue
+            did = new_download_id()
+            # Bind this download to THIS state file only; never let it
+            # search state/ and adopt another download's progress.
+            dl = Download(did, url, st.get("headers") or {},
+                          resume_path=path)
             _downloads[did] = dl
             dl.thread.start()
             set_status(did, url=url, status="resuming", done_bytes=0)
@@ -718,7 +782,11 @@ class App(tk.Tk):
         outer = tk.Frame(self, bg=BG)
         outer.pack(fill="both", expand=True, padx=24, pady=8)
 
-        self.canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0)
+        # yscrollincrement=1 -> "units" means pixels, which keeps wheel
+        # scrolling smooth instead of jumping 1/10 of the window per notch
+        # (big jumps are what made the cards tear on Windows).
+        self.canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0,
+                                yscrollincrement=1)
         # working but invisible scrollbar: style with no grip/trough
         style.configure("Invisible.Vertical.TScrollbar", gripcount=0,
                         background=BG, troughcolor=BG, bordercolor=BG,
@@ -740,12 +808,14 @@ class App(tk.Tk):
 
         # mouse wheel (Windows: 120 per click)
         self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
-        self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
+        self.canvas.bind_all("<Button-4>", lambda e: self._wheel(120))
+        self.canvas.bind_all("<Button-5>", lambda e: self._wheel(-120))
 
         self.rows = {}  # did -> widgets
         self.row_added = {}  # did -> timestamp (to expire completed)
-        self.after(500, self.refresh)
+        self.hidden = set()  # removed from the list by the user
+        self._refresh_job = None
+        self._refresh_job = self.after(500, self.refresh)
 
         self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
 
@@ -789,12 +859,25 @@ class App(tk.Tk):
 
     def _on_body_configure(self, event):
         # update scroll region as content grows/shrinks
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        bbox = self.canvas.bbox("all")
+        if bbox:
+            self.canvas.configure(scrollregion=bbox)
+
+    def _wheel(self, delta):
+        """Scroll by pixels (yscrollincrement=1) and force an immediate
+        redraw; large 1/10-window jumps leave unpainted cards on Windows."""
+        bbox = self.canvas.bbox("all")
+        if not bbox or self.canvas.winfo_height() >= (bbox[3] - bbox[1]):
+            return
+        px = int(-delta * 0.35)  # ~42 px per wheel notch
+        if px == 0:
+            px = -1 if delta > 0 else 1
+        self.canvas.yview_scroll(px, "units")
+        self.canvas.update_idletasks()
 
     def _on_mousewheel(self, event):
-        # only scroll if content is larger than the visible area
-        if self.canvas.winfo_height() < self.canvas.bbox("all")[3]:
-            self.canvas.yview_scroll(-1 * (event.delta // 120), "units")
+        self._wheel(event.delta)
+        return "break"
 
     # ---------- tray ----------
 
@@ -847,30 +930,45 @@ class App(tk.Tk):
             pass
 
     def refresh(self):
-        self.status_lbl.config(
-            text=f"saving to {DOWNLOAD_DIR}")
+        try:
+            if self.status_lbl.cget("text") != f"saving to {DOWNLOAD_DIR}":
+                self.status_lbl.config(text=f"saving to {DOWNLOAD_DIR}")
 
-        with _lock:
-            snap = {k: dict(v) for k, v in _status.items()}
+            with _lock:
+                snap = {k: dict(v) for k, v in _status.items()}
 
-        # expires completed rows after 20s; removes rows of vanished downloads
-        now = time.time()
-        for did, s in snap.items():
-            if s.get("status") == "completed":
-                self.row_added.setdefault(did, now)
-        for did in list(self.rows):
-            s = snap.get(did)
-            if s is None:
-                self._remove_row(did)
-            elif s.get("status") == "completed" and now - self.row_added.get(did, 0) > 20:
-                self._remove_row(did)
-                del snap[did]
+            # expires completed rows after 20s; removes rows of vanished
+            # downloads
+            now = time.time()
+            for did, s in snap.items():
+                if s.get("status") == "completed":
+                    self.row_added.setdefault(did, now)
+            for did in list(self.rows):
+                s = snap.get(did)
+                if s is None:
+                    self._remove_row(did)
+                elif s.get("status") == "completed" and \
+                        now - self.row_added.get(did, 0) > 20:
+                    # keep it gone; otherwise the next refresh saw the
+                    # status still in _status and added the card back,
+                    # forever (card appeared/disappeared every 20s)
+                    self.hidden.add(did)
+                    self._remove_row(did)
+                    del snap[did]
 
-        for did, s in snap.items():
-            if did not in self.rows:
-                self._add_row(did, s)
-            self._update_row(did, s)
-        self.after(500, self.refresh)
+            for did, s in snap.items():
+                if did in self.hidden:
+                    continue
+                if did not in self.rows:
+                    self._add_row(did, s)
+                self._update_row(did, s)
+        except Exception:
+            log(f"GUI refresh error:\n{traceback.format_exc()}")
+        finally:
+            # Exactly ONE refresh loop. Before, every pause/cancel added
+            # another timer and the UI ended up updating itself several
+            # times per tick (flicker/tearing while scrolling).
+            self._refresh_job = self.after(500, self.refresh)
 
     def _add_row(self, did, s):
         card = tk.Frame(self.body, bg=CARD, highlightthickness=0)
@@ -923,6 +1021,8 @@ class App(tk.Tk):
 
         self.rows[did] = {"card": card, "bar": bar, "info": info,
                           "badge": badge, "parts_box": parts_box, "parts": {},
+                          "parts_order": [], "summary": None,
+                          "name_label": lbl, "actions": actions,
                           "btn_pause": btn_pause, "btn_cancel": btn_cancel,
                           "btn_remove": btn_remove}
         self.row_added[did] = time.time()
@@ -941,15 +1041,20 @@ class App(tk.Tk):
 
     def _ensure_open_button(self, did, w):
         """Create (once) the active 'Show in folder' button on completed cards."""
-        if "btn_open" in w and w["btn_open"].winfo_exists():
-            w["btn_open"].pack(side="left", padx=(8, 0))
-            return w["btn_open"]
-        btn = tk.Button(w["card"], text="📂 Show in folder", font=("Segoe UI", 9),
+        btn = w.get("btn_open")
+        if btn is not None and btn.winfo_exists():
+            btn.pack(side="left", padx=(8, 0))
+            return btn
+        # must live in the same frame as its siblings (pack after= needs a
+        # sibling; the old code used the header badge as anchor and raised
+        # a TclError when the download completed)
+        btn = tk.Button(w["actions"], text="📂 Show in folder",
+                        font=("Segoe UI", 9),
                         bg="#12251a", fg=GREEN, activebackground="#1a3a28",
                         activeforeground=GREEN, relief="flat", bd=0,
                         padx=12, pady=4, cursor="hand2",
                         command=lambda d=did: self._open_folder(d))
-        btn.pack(side="left", padx=(8, 0), after=w["badge"])
+        btn.pack(side="left", padx=(8, 0))
         return btn
 
     def _open_folder(self, did):
@@ -975,26 +1080,40 @@ class App(tk.Tk):
 
     def _remove_from_list(self, did):
         """Remove only from the UI list; files and state stay on disk."""
-        w = self.rows.get(did)
+        self.hidden.add(did)
+        w = self.rows.pop(did, None)
         if w:
             w["card"].destroy()
-        self.rows.pop(did, None)
         self.row_added.pop(did, None)
 
     def refresh_now(self):
-        # force immediate refresh (used after actions)
-        self.after_cancel(getattr(self, "_refresh_job", None) or 0)
+        # force immediate refresh (used after actions) without creating a
+        # second parallel refresh loop
+        job = self._refresh_job
+        self._refresh_job = None
+        if job:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
         self.refresh()
 
     # ---------- parts (tree) ----------
 
+    MAX_PART_ROWS = 24
+
     def _update_parts(self, did, detail):
-        """Indented tree: each part with its own bar, size and speed."""
+        """Indented tree with a bounded number of rows.
+
+        A 33 GB file is split into ~500 blocks. Creating one Tk frame +
+        labels + progressbar for every block (the old behaviour) made the
+        window extremely heavy and produced the torn/blank cards while
+        scrolling on Windows. Only the active window of blocks is shown.
+        """
         w = self.rows.get(did)
         if not w:
             return
         box = w["parts_box"]
-        total = w["info_total"] if hasattr(w, "info_total") else None
 
         n = len(detail)
         if n <= 1:
@@ -1002,34 +1121,70 @@ class App(tk.Tk):
             for child in box.winfo_children():
                 child.destroy()
             w["parts"].clear()
+            w["parts_order"] = []
+            w["summary"] = None
             return
 
-        # (re)create rows if the number of parts changed
-        if len(w["parts"]) != n:
-            for child in box.winfo_children():
-                child.destroy()
-            w["parts"].clear()
-            for i in range(n):
-                row = tk.Frame(box, bg="#101018")
-                row.pack(fill="x", pady=2, padx=(28, 0), ipady=4)
-                # visual tree connector line
-                tk.Frame(row, bg=ACCENT, width=2).pack(side="left", fill="y")
+        max_rows = self.MAX_PART_ROWS
+        if n <= max_rows:
+            shown = detail
+            hidden_count = 0
+        else:
+            incomplete = [p for p in detail if not p.get("complete")]
+            shown = (incomplete or detail[-max_rows:])[:max_rows]
+            hidden_count = n - len(shown)
 
-                head = tk.Frame(row, bg="#101018")
-                head.pack(fill="x", padx=10, pady=(4, 0))
-                name = tk.Label(head, text=f"part {i+1}", font=("Segoe UI", 9, "bold"),
-                                bg="#101018", fg=FG, anchor="w")
-                name.pack(side="left")
-                stat = tk.Label(head, text="", font=("Segoe UI", 8),
-                                bg="#101018", fg=MUTED, anchor="e")
-                stat.pack(side="right")
-                bar = ttk.Progressbar(row, style="DM.Horizontal.TProgressbar",
-                                      maximum=100, value=0)
-                bar.pack(fill="x", padx=10, pady=(2, 4))
-                w["parts"][i] = {"row": row, "bar": bar, "stat": stat}
+        order = [p["i"] for p in shown]
 
-        for i, p in enumerate(detail):
-            ui = w["parts"].get(i)
+        # destroy rows that left the sliding window
+        for i in list(w["parts"]):
+            if i not in order:
+                w["parts"].pop(i)["row"].destroy()
+
+        # re-pack only when the visible set/order changes (rare), never on
+        # every 500 ms refresh
+        if order != w.get("parts_order"):
+            for ui in w["parts"].values():
+                ui["row"].pack_forget()
+            for i in order:
+                ui = w["parts"].get(i)
+                if ui is None:
+                    row = tk.Frame(box, bg="#101018")
+                    # visual tree connector line
+                    tk.Frame(row, bg=ACCENT, width=2).pack(
+                        side="left", fill="y")
+                    head = tk.Frame(row, bg="#101018")
+                    head.pack(fill="x", padx=10, pady=(4, 0))
+                    tk.Label(head, text=f"part {i+1}",
+                             font=("Segoe UI", 9, "bold"), bg="#101018",
+                             fg=FG, anchor="w").pack(side="left")
+                    stat = tk.Label(head, text="", font=("Segoe UI", 8),
+                                    bg="#101018", fg=MUTED, anchor="e")
+                    stat.pack(side="right")
+                    bar = ttk.Progressbar(
+                        row, style="DM.Horizontal.TProgressbar",
+                        maximum=100, value=0)
+                    bar.pack(fill="x", padx=10, pady=(2, 4))
+                    ui = {"row": row, "bar": bar, "stat": stat}
+                    w["parts"][i] = ui
+                ui["row"].pack(fill="x", pady=2, padx=(28, 0), ipady=4)
+
+            summary = w.get("summary")
+            if summary is None or not summary.winfo_exists():
+                summary = tk.Label(box, text="", font=("Segoe UI", 8),
+                                   bg=CARD, fg=MUTED, anchor="w")
+                w["summary"] = summary
+            if hidden_count:
+                summary.config(
+                    text=f"mostrando {len(shown)} de {n} blocos "
+                         f"(janela ativa)")
+                summary.pack(fill="x", padx=(38, 0), pady=(2, 0))
+            else:
+                summary.pack_forget()
+            w["parts_order"] = order
+
+        for p in shown:
+            ui = w["parts"].get(p["i"])
             if not ui:
                 continue
             expected = p.get("expected")
@@ -1039,7 +1194,9 @@ class App(tk.Tk):
             if p.get("complete"):
                 txt = f"✔ {fmt_gb(done)}"
             else:
-                txt = f"{fmt_gb(done)} / {fmt_gb(expected) if expected else '?'}  ·  {fmt_speed(p.get('speed', 0))}"
+                txt = (f"{fmt_gb(done)} / "
+                       f"{fmt_gb(expected) if expected else '?'}  ·  "
+                       f"{fmt_speed(p.get('speed', 0))}")
             ui["stat"].config(text=txt,
                               fg=GREEN if p.get("complete") else MUTED)
 
@@ -1055,6 +1212,12 @@ class App(tk.Tk):
 
         w["bar"].config(value=pct or 0)
 
+        # keep the visible filename in sync (probe may discover the real
+        # name only after the row was created from the raw URL)
+        new_name = os.path.basename(s.get("file") or s.get("url") or "download")
+        if new_name and new_name != os.path.basename(w["name_label"].cget("text")):
+            w["name_label"].config(text=new_name)
+
         if status == "completed":
             w["bar"].config(value=100)
             w["badge"].config(text="✔ completed", fg=GREEN)
@@ -1062,6 +1225,8 @@ class App(tk.Tk):
             w["btn_pause"].pack_forget()
             w["btn_cancel"].pack_forget()
             w["btn_open"] = self._ensure_open_button(did, w)
+            if w["parts"]:
+                self._update_parts(did, [])  # hide stale per-part bars
             return
 
         if status == "error":
@@ -1093,6 +1258,7 @@ class App(tk.Tk):
         w = self.rows.pop(did, None)
         if w:
             w["card"].destroy()
+        self.row_added.pop(did, None)
 
 
 # ================= main =================
@@ -1107,6 +1273,8 @@ def main():
     if already or not mutex:
         log("MiniDM already running - closing duplicate instance")
         return
+    # mutex is kept alive for the process lifetime
+    globals()["_mutex_handle"] = mutex
     start_server()
     app = App()
     app.mainloop()
