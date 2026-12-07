@@ -63,7 +63,9 @@ def get_status():
         snap = {k: dict(v) for k, v in _status.items()}
     for s in snap.values():
         done, total = s.get("done_bytes", 0), s.get("total", 0)
-        s["percent"] = round(done / total * 100, 2) if total else None
+        s["percent"] = (100.0 if s.get("status") in ("completed", "finalizing")
+                        else round(max(0, min(done / total, 1)) * 100, 2)
+                        if total else None)
         s["speed_mbps"] = round(s.get("speed", 0) / 1e6, 2)
     return snap
 
@@ -593,7 +595,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/status":
             self._send(200, {"ok": True, "downloads": get_status()})
         elif self.path == "/ping":
-            self._send(200, {"ok": True, "version": "2.0"})
+            self._send(200, {"ok": True, "version": "2.1"})
         else:
             self._send(404, {"ok": False})
 
@@ -634,8 +636,8 @@ class Handler(BaseHTTPRequestHandler):
             did = new_download_id()
             dl = Download(did, url, headers)
             _downloads[did] = dl
-            dl.thread.start()
             set_status(did, url=url, status="starting", done_bytes=0)
+            dl.thread.start()
             log(f"[{did}] new download: {url[:120]}")
             self._send(200, {"ok": True, "id": did})
             return
@@ -812,7 +814,6 @@ class App(tk.Tk):
         self.canvas.bind_all("<Button-5>", lambda e: self._wheel(-120))
 
         self.rows = {}  # did -> widgets
-        self.row_added = {}  # did -> timestamp (to expire completed)
         self.hidden = set()  # removed from the list by the user
         self._refresh_job = None
         self._refresh_job = self.after(500, self.refresh)
@@ -934,30 +935,18 @@ class App(tk.Tk):
             if self.status_lbl.cget("text") != f"saving to {DOWNLOAD_DIR}":
                 self.status_lbl.config(text=f"saving to {DOWNLOAD_DIR}")
 
-            with _lock:
-                snap = {k: dict(v) for k, v in _status.items()}
+            snap = get_status()
 
-            # expires completed rows after 20s; removes rows of vanished
-            # downloads
-            now = time.time()
-            for did, s in snap.items():
-                if s.get("status") == "completed":
-                    self.row_added.setdefault(did, now)
+            # Rows stay after completion until the user removes them.
+            # Cancelled downloads vanish on their own.
             for did in list(self.rows):
                 s = snap.get(did)
-                if s is None:
+                if s is None or s.get("status") == "cancelled":
                     self._remove_row(did)
-                elif s.get("status") == "completed" and \
-                        now - self.row_added.get(did, 0) > 20:
-                    # keep it gone; otherwise the next refresh saw the
-                    # status still in _status and added the card back,
-                    # forever (card appeared/disappeared every 20s)
-                    self.hidden.add(did)
-                    self._remove_row(did)
-                    del snap[did]
+                    snap.pop(did, None)
 
             for did, s in snap.items():
-                if did in self.hidden:
+                if did in self.hidden or s.get("status") == "cancelled":
                     continue
                 if did not in self.rows:
                     self._add_row(did, s)
@@ -979,14 +968,23 @@ class App(tk.Tk):
         name = os.path.basename(s.get("file") or s.get("url") or "download")
         lbl = tk.Label(top, text=name, font=("Segoe UI", 11, "bold"),
                        bg=CARD, fg=FG, anchor="w")
-        lbl.pack(side="left")
         badge = tk.Label(top, text="", font=("Segoe UI", 10, "bold"),
                          bg=CARD, fg=ACCENT)
         badge.pack(side="right")
+        lbl.pack(side="left", fill="x", expand=True)
 
         bar = ttk.Progressbar(card, style="DM.Horizontal.TProgressbar",
                               maximum=100, value=0, mode="determinate")
         bar.pack(fill="x", padx=16, pady=(10, 6))
+
+        # assembly (merge) bar: hidden until the download finishes
+        asm = tk.Frame(card, bg=CARD)
+        asm_lbl = tk.Label(asm, text="Assembling file...", font=("Segoe UI", 9),
+                           bg=CARD, fg=GREEN, anchor="w")
+        asm_lbl.pack(fill="x")
+        asm_bar = ttk.Progressbar(asm, style="DM.Horizontal.TProgressbar",
+                                  maximum=100, value=0, mode="determinate")
+        asm_bar.pack(fill="x", pady=(2, 0))
 
         info = tk.Label(card, text="", font=("Segoe UI", 9),
                         bg=CARD, fg=MUTED, anchor="w")
@@ -1007,25 +1005,24 @@ class App(tk.Tk):
                                padx=12, pady=4, cursor="hand2",
                                command=lambda d=did: self._cancel(d))
         btn_cancel.pack(side="left", padx=(8, 0))
-        # remove from list (files stay on disk)
+        # remove from list (files stay on disk) - packed only when completed
         btn_remove = tk.Button(actions, text="Remove from list", font=("Segoe UI", 9),
                                bg="#23232e", fg=MUTED, activebackground="#2e2e3a",
                                activeforeground=FG, relief="flat", bd=0,
                                padx=12, pady=4, cursor="hand2",
                                command=lambda d=did: self._remove_from_list(d))
-        btn_remove.pack(side="left", padx=(8, 0))
 
         # container for the part rows (indented)
         parts_box = tk.Frame(card, bg=CARD)
         parts_box.pack(fill="x", padx=16, pady=(8, 0))
 
         self.rows[did] = {"card": card, "bar": bar, "info": info,
+                          "asm": asm, "asm_lbl": asm_lbl, "asm_bar": asm_bar,
                           "badge": badge, "parts_box": parts_box, "parts": {},
                           "parts_order": [], "summary": None,
                           "name_label": lbl, "actions": actions,
                           "btn_pause": btn_pause, "btn_cancel": btn_cancel,
                           "btn_remove": btn_remove}
-        self.row_added[did] = time.time()
 
     # ---------- button actions ----------
 
@@ -1043,7 +1040,8 @@ class App(tk.Tk):
         """Create (once) the active 'Show in folder' button on completed cards."""
         btn = w.get("btn_open")
         if btn is not None and btn.winfo_exists():
-            btn.pack(side="left", padx=(8, 0))
+            if not btn.winfo_manager():
+                btn.pack(side="left", padx=(8, 0))
             return btn
         # must live in the same frame as its siblings (pack after= needs a
         # sibling; the old code used the header badge as anchor and raised
@@ -1079,12 +1077,12 @@ class App(tk.Tk):
         self.after(300, self.refresh_now)
 
     def _remove_from_list(self, did):
-        """Remove only from the UI list; files and state stay on disk."""
+        """Dismiss a completed card without touching its file."""
+        with _lock:
+            if _status.get(did, {}).get("status") != "completed":
+                return
         self.hidden.add(did)
-        w = self.rows.pop(did, None)
-        if w:
-            w["card"].destroy()
-        self.row_added.pop(did, None)
+        self._remove_row(did)
 
     def refresh_now(self):
         # force immediate refresh (used after actions) without creating a
@@ -1176,8 +1174,8 @@ class App(tk.Tk):
                 w["summary"] = summary
             if hidden_count:
                 summary.config(
-                    text=f"mostrando {len(shown)} de {n} blocos "
-                         f"(janela ativa)")
+                    text=f"showing {len(shown)} of {n} blocks "
+                         f"(active window)")
                 summary.pack(fill="x", padx=(38, 0), pady=(2, 0))
             else:
                 summary.pack_forget()
@@ -1204,13 +1202,12 @@ class App(tk.Tk):
         w = self.rows.get(did)
         if not w:
             return
-        total = s.get("total", 0)
-        done = s.get("done_bytes", 0)
+        total = s.get("total", 0) or 0
+        done = s.get("done_bytes", 0) or 0
         pct = s.get("percent")
         status = s.get("status", "")
-        parts_done, parts_total = s.get("parts_done", 0), s.get("parts_total", 0)
-
-        w["bar"].config(value=pct or 0)
+        parts_done = s.get("parts_done", 0) or 0
+        parts_total = s.get("parts_total", 0) or 0
 
         # keep the visible filename in sync (probe may discover the real
         # name only after the row was created from the raw URL)
@@ -1220,45 +1217,83 @@ class App(tk.Tk):
 
         if status == "completed":
             w["bar"].config(value=100)
-            w["badge"].config(text="✔ completed", fg=GREEN)
-            w["info"].config(text=f"{fmt_gb(total)} saved to {s.get('file', '')}")
+            w["badge"].config(text="✔ Completed", fg=GREEN)
             w["btn_pause"].pack_forget()
             w["btn_cancel"].pack_forget()
+            self._show_assembly(w, s, done=True)
             w["btn_open"] = self._ensure_open_button(did, w)
+            if not w["btn_remove"].winfo_manager():
+                w["btn_remove"].pack(side="left", padx=(8, 0))
             if w["parts"]:
                 self._update_parts(did, [])  # hide stale per-part bars
+            bits = ["100.0%"]
+            if total:
+                bits.append(fmt_gb(total))
+            if parts_total:
+                bits.append(f"{parts_total}/{parts_total} parts")
+            bits.append(f"saved to {s.get('file', '')}")
+            w["info"].config(text="  ·  ".join(bits))
             return
 
-        if status == "error":
-            w["badge"].config(text="✖ error", fg="#ff5c7a")
-        elif status == "finalizing":
-            w["badge"].config(text="assembling file...", fg=GREEN)
-        elif status == "paused":
-            w["badge"].config(text="⏸ paused", fg=MUTED)
-            w["btn_pause"].config(text="▶ Resume")
-        else:
-            w["badge"].config(text="downloading", fg=ACCENT)
-            w["btn_pause"].config(text="⏸ Pause")
-
+        w["bar"].config(value=pct or 0)
         bits = []
         if pct is not None:
             bits.append(f"{pct:.1f}%")
         if total:
             bits.append(f"{fmt_gb(done)} / {fmt_gb(total)}")
+        elif done:
+            bits.append(fmt_gb(done))
         if s.get("speed"):
             bits.append(fmt_speed(s["speed"]))
-        if parts_total > 1:
+        if parts_total:
             bits.append(f"{parts_done}/{parts_total} parts")
         w["info"].config(text="  ·  ".join(bits))
 
+        cancelling = w["btn_cancel"]
+        cancelling.config(text="✕ Cancel")
+        if not cancelling.winfo_manager():
+            cancelling.pack(side="left", padx=(8, 0))
+        if status == "finalizing":
+            w["btn_pause"].pack_forget()
+            self._show_assembly(w, s, done=False)
+            w["badge"].config(text="Assembling...", fg=GREEN)
+            if w["parts"]:
+                self._update_parts(did, [])
+            return
+
+        if w["asm"].winfo_manager():
+            w["asm"].pack_forget()
+        if status == "error":
+            w["badge"].config(text="✖ Error", fg="#ff5c7a")
+            w["btn_pause"].pack_forget()
+        else:
+            paused = status == "paused"
+            label = status.capitalize() if status else "Downloading"
+            w["badge"].config(text=label, fg=MUTED if paused else ACCENT)
+            w["btn_pause"].config(text="▶ Resume" if paused else "⏸ Pause")
+            if not w["btn_pause"].winfo_manager():
+                w["btn_pause"].pack(side="left", before=cancelling)
+
         # per-part sub-bars (indented tree)
         self._update_parts(did, s.get("parts_detail") or [])
+
+    def _show_assembly(self, w, s, done=False):
+        """Second bar under the download bar, visible only at assembly."""
+        if done:
+            pct, text = 100.0, "Assembly complete · 100%"
+        else:
+            apct = s.get("assemble_percent")
+            pct = float(apct) if isinstance(apct, (int, float)) else 0.0
+            text = f"Assembling file... {pct:.0f}%"
+        w["asm_bar"].config(value=max(0.0, min(pct, 100.0)))
+        w["asm_lbl"].config(text=text)
+        if not w["asm"].winfo_manager():
+            w["asm"].pack(fill="x", padx=16, pady=(0, 6), after=w["bar"])
 
     def _remove_row(self, did):
         w = self.rows.pop(did, None)
         if w:
             w["card"].destroy()
-        self.row_added.pop(did, None)
 
 
 # ================= main =================

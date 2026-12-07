@@ -273,6 +273,7 @@ class Download:
         self._work = None           # queue of pending chunk indices
         self._work_lock = threading.Lock()
         self._save_lock = threading.Lock()
+        self._completed = False
         self._last_save = 0.0
         self._bytes_sample_base = 0
         self._etag_seen = False
@@ -655,7 +656,8 @@ class Download:
         c = self.chunks[0]
         part = self._chunk_file(0)
         cur = os.path.getsize(part) if os.path.exists(part) else 0
-        fails = 0
+        last_report = time.monotonic()
+        last_done = cur
         while not self.stop_flag.is_set():
             self._pause_event.wait()
             if self.stop_flag.is_set():
@@ -671,6 +673,8 @@ class Download:
                         with open(part, "wb"):
                             pass
                         cur = 0
+                        c.done = 0
+                        last_done = 0
                     with open(part, "ab", buffering=CHUNK_SIZE) as f:
                         while not self.stop_flag.is_set():
                             if not self._pause_event.wait(timeout=1.0):
@@ -682,6 +686,16 @@ class Download:
                             cur += len(buf)
                             c.done = cur
                             self._maybe_save()
+                            now = time.monotonic()
+                            elapsed = now - last_report
+                            if elapsed >= 0.5 and not self.stop_flag.is_set():
+                                speed = max(0, cur - last_done) / elapsed
+                                if self.paused:
+                                    set_status(self.did, done_bytes=cur, speed=0)
+                                else:
+                                    set_status(self.did, done_bytes=cur, speed=speed,
+                                               status="downloading")
+                                last_report, last_done = now, cur
                 if self.total is None or cur >= (self.total or 0):
                     break
             except _RangeIgnored:
@@ -689,13 +703,13 @@ class Download:
                 with open(part, "wb"):
                     pass
                 cur = 0
+                c.done = 0
+                last_done = 0
             except _HTTP_ERRORS as e:
                 if self.stop_flag.is_set():
                     return
-                fails += 1
-                set_status(self.did,
-                           status=f"reconnecting ({fails}x) "
-                                  f"em {int(RETRY_DELAY)}s")
+                if not self.paused:
+                    set_status(self.did, status="reconnecting", speed=0)
                 log(f"[{self.did}] stream dropped ({e!r}); "
                     f"resuming em {RETRY_DELAY:.0f}s de {cur:,} bytes")
                 time.sleep(RETRY_DELAY)
@@ -815,6 +829,8 @@ class Download:
         finished = False
         while not self.stop_flag.is_set():
             time.sleep(CONN_WINDOW)
+            if self.stop_flag.is_set():
+                break
             done = self._bytes_done()
             dt = max(time.time() - base_time, 1e-6)
             spd = (done - base_done) / dt
@@ -822,10 +838,12 @@ class Download:
             # live status (speed smoothing handled by set_status consumer)
             smooth = spd
             parts_done = self._chunks_done()
-            set_status(self.did, done_bytes=done, speed=smooth,
-                       parts_done=parts_done, total=self.total or 0,
-                       parts_detail=self._parts_detail(),
-                       status="downloading")
+            progress = dict(done_bytes=done, speed=0 if self.paused else smooth,
+                            parts_done=parts_done, total=self.total or 0,
+                            parts_detail=self._parts_detail())
+            if not self.paused and spd > 0:
+                progress["status"] = "downloading"
+            set_status(self.did, **progress)
             if self._all_work_done() and not any(t.is_alive() for t in threads):
                 finished = True
                 break
@@ -959,8 +977,8 @@ class Download:
                         self.url = fresh
                         self._save_state()
                         log(f"[{self.did}] URL refreshed after {e.code}")
-                set_status(self.did, status=f"reconnecting "
-                           f"({fails}x) em {int(RETRY_DELAY)}s")
+                if not self.paused:
+                    set_status(self.did, status="reconnecting")
                 time.sleep(RETRY_DELAY)
             except _HTTP_ERRORS as e:
                 if self.stop_flag.is_set():
@@ -968,8 +986,8 @@ class Download:
                 if rung_stop and rung_stop.is_set():
                     return
                 fails += 1
-                set_status(self.did, status=f"reconnecting "
-                           f"({fails}x) em {int(RETRY_DELAY)}s")
+                if not self.paused:
+                    set_status(self.did, status="reconnecting")
                 log(f"[{self.did}] block {c.index} dropped ({e!r}); "
                     f"resuming em {RETRY_DELAY:.0f}s de {c.done:,} bytes")
                 time.sleep(RETRY_DELAY)
@@ -1027,23 +1045,41 @@ class Download:
                         f"({actual:,}/{c.size:,})")
                     return False
 
+            # All blocks are byte-complete: from here on the download bar is
+            # full and a second bar reports the merge/assembly progress.
+            total_bytes = sum(c.size for c in self.chunks) or (self.total or 0)
+            set_status(self.did, status="finalizing", speed=0,
+                       done_bytes=total_bytes, total=total_bytes,
+                       parts_total=len(self.chunks),
+                       parts_done=len(self.chunks),
+                       assemble_percent=0)
+            log(f"[{self.did}] assembling {len(self.chunks)} blocks "
+                f"({total_bytes/1e9:.2f} GB)")
+
             tmp = self.final_path + ".minidm.tmp"
             if len(self.chunks) == 1:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-                os.replace(self._chunk_file(0), tmp)
+                # No merge needed. Keep the part in place until the final rename.
+                tmp = self._chunk_file(0)
             else:
                 # 4MB buffer measured fastest; keep ONE fsync for durability
+                written = 0
+                last_report = 0
+                report_step = max(8 << 20, total_bytes // 100)  # ~1% updates
                 with open(tmp, "wb", buffering=4 << 20) as out:
                     for c in self.chunks:
                         if self.cancelled or self.stop_flag.is_set():
                             break
                         with open(self._chunk_file(c.index), "rb", buffering=4 << 20) as f:
-                            while True:
+                            while not self.stop_flag.is_set():
                                 b = f.read(4 << 20)
                                 if not b:
                                     break
                                 out.write(b)
+                                written += len(b)
+                                if written - last_report >= report_step:
+                                    last_report = written
+                                    percent = min(written / total_bytes * 100, 99.0)
+                                    set_status(self.did, assemble_percent=percent)
                     out.flush()
                     if not (self.cancelled or self.stop_flag.is_set()):
                         os.fsync(out.fileno())
@@ -1053,17 +1089,27 @@ class Download:
                     except OSError:
                         pass
                     return False
+                if written != total_bytes:
+                    raise OSError(f"Assembled {written} of {total_bytes} bytes")
+            # Serialize the final rename with cancellation, without blocking
+            # cancellation while the parts are copied.
+            with self._save_lock:
+                if self.stop_flag.is_set():
+                    return False
+                os.replace(tmp, self.final_path)
+                self._completed = True
+            size = total_bytes
+            set_status(self.did, status="completed", done_bytes=size,
+                       total=size, speed=0,
+                       parts_total=len(self.chunks),
+                       parts_done=len(self.chunks), percent=100.0,
+                       assemble_percent=100.0, parts_detail=[])
+            if len(self.chunks) > 1:
                 for c in self.chunks:
                     try:
                         os.remove(self._chunk_file(c.index))
                     except OSError:
                         pass
-
-            os.replace(tmp, self.final_path)
-            size = os.path.getsize(self.final_path)
-            set_status(self.did, status="completed", done_bytes=size,
-                       total=size, speed=0,
-                       parts_done=len(self.chunks), percent=100.0)
             log(f"[{self.did}] COMPLETED: {self.final_path} "
                 f"({size/1e9:.2f} GB)")
             if self.state_path:
@@ -1097,8 +1143,11 @@ class Download:
     def cancel(self, remove_files=True):
         # Set this BEFORE stopping: a worker finishing at the same time must
         # not be able to re-save the state file after the cleanup deletes it.
-        self.cancelled = True
-        self.stop_flag.set()
+        with self._save_lock:
+            if self._completed:
+                return
+            self.cancelled = True
+            self.stop_flag.set()
         self.paused = False
         self._pause_event.set()
         set_status(self.did, status="cancelled", speed=0)

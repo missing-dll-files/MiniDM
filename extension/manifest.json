@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MiniDM Interceptor",
-  "version": "2.0",
+  "version": "2.1",
   "description": "Intercepta downloads acima do limite configurado (2 GB por padrao) e envia para o Mini Download Manager (com retomada).",
   "permissions": ["downloads", "cookies", "notifications", "storage"],
   "host_permissions": ["http://127.0.0.1:8642/*", "http://*/*", "https://*/*"],
