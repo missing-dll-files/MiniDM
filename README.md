@@ -3,7 +3,8 @@
 A lightweight download manager in **pure Python (stdlib + tkinter)** featuring:
 
 - 🖤 **Modern dark-mode UI** (no console, single window)
-- 🧩 **Adaptive multi-connection engine**: dynamic 64 MB blocks, automatically climbing 4 → 8 → 16 → 32 connections for large files and backing off when more connections stop helping (global cap of 48 across all downloads)
+- 🧩 **Adaptive multi-connection engine**: dynamic 64 MiB blocks, starting with 2 connections and comparing 1, 2, 4 and 8 as needed (global cap of 16 across multipart downloads)
+- 💾 **Storage-aware pacing**: Windows volume latency and queue depth guide a shared I/O budget for downloads and assembly so competing tasks can get disk time
 - 🔁 **Crash-proof resume**: internet drops, app closed, PC reboot or power loss — **never restarts from zero**
 - 🛡️ **Guaranteed integrity**: the final file only appears once it is 100% intact (atomic assembly with `fsync`)
 - 🧲 **Automatic Chrome interception**: downloads over 2 GB go straight to the manager, no torrent needed
@@ -27,7 +28,7 @@ MiniDM (app.py)  ── dark tkinter GUI + local HTTP server :8642
 engine.py  ── adaptive multi-connection downloader (64 MB dynamic blocks)
       │
       ├── block 1 ──┐
-      ├── block 2   │  4 → 8 → 16 → 32 connections (Range requests),
+      ├── block 2   │  1, 2, 4 or 8 connections (Range requests),
       ├── ...       │  each block saved to .cN.part, progress saved every 8 s
       └── block N ──┘
       │
@@ -86,13 +87,14 @@ pip install pystray pillow
    - **Load unpacked** → select the `extension/` folder
    - In the extension panel you can change the 2 GB threshold
 
-5. **Start with Windows**: copy/create a shortcut to `app.py` (using `pythonw.exe`)
-   in the startup folder:
-   - `Win+R` → `shell:startup` → Enter
-   - Create a shortcut pointing to:
-     ```
-     "C:\path\to\pythonw.exe" "C:\path\to\MiniDM\app.py"
-     ```
+5. **Start MiniDM**: double-click `start_minidm.bat`. The first run builds
+   `MiniDM.exe` using the Windows .NET Framework compiler. The executable hosts
+   Python inside the MiniDM process, so Task Manager shows MiniDM and its icon.
+
+   To start it with Windows:
+    - `Win+R` → `shell:startup` → Enter
+    - Create a shortcut to `start_minidm.bat` in that folder. If you have an
+      older shortcut that runs `pythonw.exe`, replace it.
 
 ---
 
@@ -119,6 +121,7 @@ Extension panel (MiniDM icon in Chrome → options): threshold in GB, default **
 MiniDM/
 ├── app.py              # GUI + local HTTP server + Chrome bridge
 ├── engine.py           # adaptive multi-connection download engine
+├── disk_pacing.py      # shared storage monitoring and I/O budget
 ├── icon.png / minidm.ico
 ├── extension/          # Chrome extension (Manifest V3)
 │   ├── manifest.json
@@ -128,7 +131,8 @@ MiniDM/
 ├── bench_server.py     # local Range-capable server used by the benchmark
 ├── state/              # (generated) pending-download state (JSON)
 ├── logs/               # (generated) minidm.log
-└── start_minidm.bat    # optional launcher
+├── MiniDM.cs           # Windows executable entry point
+└── start_minidm.bat    # builds and starts MiniDM.exe
 ```
 
 ### How each piece works
@@ -136,12 +140,18 @@ MiniDM/
 **`engine.py`**
 - `Download`: splits the file into dynamic 64 MB blocks (16 MB minimum tail),
   schedules them onto a worker pool, and owns resume/cancel/state logic;
-- `_adaptive_phase`: for files ≥ 1 GiB, tests 4 → 8 → 16 → 32 connections,
-  climbs while throughput gains ≥ 10%, backs off when it drops below 85% and
-  finishes on the best rung; smaller files use a fixed 16 connections;
-- a process-wide governor caps total connections at 48 across simultaneous
-  downloads and makes new downloads wait for capacity instead of running zero
-  workers;
+- `_adaptive_phase` starts with 2 workers. It compares sustained speed when
+  there is enough work left, requires more than 10% gain to add workers, and
+  prefers the lower count if it retains at least 95% of the measured speed.
+  It reduces the count under sustained disk pressure and reevaluates later;
+- a process-wide governor caps multipart connections at 16 and makes new
+  multipart downloads wait for capacity;
+- on Windows, download and assembly threads run in background mode so
+  foreground work gets higher I/O priority;
+- `disk_pacing.py` samples average read/write response time and queue depth
+  on local Windows volumes. Downloads and assembly share a rate limit per
+  volume, reduced under sustained pressure and gradually relaxed when the
+  disk recovers. If measurements are unavailable, the shared cap is 48 MiB/s;
 - `_chunk_worker`: retry loop — HTTP 403/410/419/429 triggers URL refresh;
 - `_assemble_loop`: validates sizes → merges into `.tmp` → `fsync` →
   `os.replace` (atomic).

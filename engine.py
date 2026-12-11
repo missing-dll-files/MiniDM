@@ -25,40 +25,60 @@ import urllib.error
 import urllib.request
 from urllib.parse import unquote, urlparse
 
+import disk_pacing
+
 try:
     import pycurl  # optional fast transport
     _HAVE_PYCURL = True
 except ImportError:
     _HAVE_PYCURL = False
 
+if os.name == "nt":
+    import ctypes
+
+    _THREAD_MODE_BACKGROUND_BEGIN = 0x10000
+    _THREAD_MODE_BACKGROUND_END = 0x20000
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetCurrentThread.restype = ctypes.c_void_p
+    _kernel32.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    _kernel32.SetThreadPriority.restype = ctypes.c_int
+
 _HTTP_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError,
                 OSError, http.client.HTTPException)
 
 # ================= tuning constants =================
 
-CHUNK_SIZE = 4 << 20            # 4 MB read buffer (was 1 MB)
+CHUNK_SIZE = 1 << 20            # limit per-connection write bursts
 BLOCK_SIZE = 64 << 20           # 64 MB dynamic blocks
 MIN_BLOCK = 16 << 20            # tail blocks may shrink to this
 RETRY_DELAY = 5.0               # seg entre retentativas
 PROBE_TIMEOUT = 30
-FLUSH_EVERY = 64 << 20          # (mantido p/ compat) fsync agora so no fim
 STATE_SAVE_EVERY = 8.0          # persist chunk progress at most every 8s
 
 # adaptive connection ladder
-CONN_LADDER = [4, 8, 16, 32]
-CONN_WINDOW = 2.5               # seconds per speed sample
-CONN_ROUNDS = 2                 # samples per rung before deciding
-ADAPTIVE_MIN_SIZE = 1 << 30     # files smaller than 1 GB: fixed 16 conns,
-                                # no ladder (ladder wastes ~10s on small files)
-CONN_GAIN = 1.10                # >10% sustained gain required to climb
-CONN_DROP = 0.85                # sustained loss below 85% -> back off
+CONN_LADDER = (1, 2, 4, 8)
+CONN_WINDOW = 1.0               # seconds per speed sample
+CONN_ROUNDS = 3                 # samples per rung after a settling window
+CONN_GAIN = 1.10
+CONN_RECHECK = 45.0
 
 # global concurrency governor
-GOV_MAX_TOTAL_CONNS = 48        # shared cap across simultaneous downloads
-GOV_MIN_PER_DL = 4
+GOV_MAX_TOTAL_CONNS = 16        # shared cap across multipart downloads
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def _run_in_background(target, *args):
+    if os.name != "nt":
+        return target(*args)
+    thread = _kernel32.GetCurrentThread()
+    background = _kernel32.SetThreadPriority(thread, _THREAD_MODE_BACKGROUND_BEGIN)
+    try:
+        return target(*args)
+    finally:
+        if background:
+            _kernel32.SetThreadPriority(thread, _THREAD_MODE_BACKGROUND_END)
 
 
 def log(msg):
@@ -81,6 +101,20 @@ class _RangeIgnored(Exception):
     """Server answered 200 to a Range request."""
 
 
+class _RemoteChanged(Exception):
+    """Saved bytes and the current response refer to different representations."""
+
+
+def _response_validator(headers):
+    etag = headers.get("ETag")
+    return etag if etag and not etag.startswith("W/") else headers.get("Last-Modified")
+
+
+def _write_bytes(file, data):
+    if file.write(data) != len(data):
+        raise OSError("escrita incompleta no disco")
+
+
 def parse_filename(cd):
     m = re.search(r"filename\*=(?:UTF-8''|utf-8'')([^;]+)", cd or "")
     if m:
@@ -98,13 +132,13 @@ def safe_name(name):
     return name
 
 
-def unique_path(path):
-    if not os.path.exists(path):
+def unique_path(path, reserved=()):
+    if _norm_path(path) not in reserved and not os.path.exists(path):
         return path
     base, ext = os.path.splitext(path)
     for i in range(1, 1000):
         p = f"{base} ({i}){ext}"
-        if not os.path.exists(p):
+        if _norm_path(p) not in reserved and not os.path.exists(p):
             return p
     return f"{base} ({time.time()}){ext}"
 
@@ -154,12 +188,79 @@ class Governor:
 _governor = Governor()
 
 
+class ConnectionTuner:
+    """Compare sustained speeds, preferring fewer connections when close."""
+
+    def __init__(self):
+        self.target = 2
+        self._probes = []
+        self._best = None
+        self._retry_at = 0.0
+        self.reset_window()
+
+    def reset_window(self):
+        self._speeds = []
+        self._settling = True
+
+    def observe(self, now, speed, active, congested, time_left):
+        if congested:
+            level = CONN_LADDER.index(self.target)
+            self.target = CONN_LADDER[max(0, level - 1)]
+            self._probes.clear()
+            self._best = None
+            self._retry_at = now
+            self.reset_window()
+            return
+        if active != self.target or speed <= 0:
+            self.reset_window()
+            return
+        # Skip benchmarks when the file is likely to finish before a fair
+        # comparison, but don't abandon a comparison that's already begun.
+        if not self._probes and self._best is None:
+            if now < self._retry_at or time_left < 2 * (CONN_ROUNDS + 1) * CONN_WINDOW:
+                return
+            level = CONN_LADDER.index(self.target)
+            self._probes = list(CONN_LADDER[max(0, level - 1):level])
+            self._probes.extend(CONN_LADDER[level + 1:])
+            self.reset_window()
+        if self._settling:
+            self._settling = False
+            return
+        self._speeds.append(speed)
+        if len(self._speeds) < CONN_ROUNDS:
+            return
+        self._finish_window(now)
+
+    def _finish_window(self, now):
+        speed = sorted(self._speeds)[CONN_ROUNDS // 2]
+        if self._best is None:
+            self._best = (self.target, speed)
+        else:
+            best_workers, best_speed = self._best
+            if self.target < best_workers:
+                if speed >= best_speed * 0.95:
+                    self._best = (self.target, speed)
+            elif speed > best_speed * CONN_GAIN:
+                self._best = (self.target, speed)
+            else:
+                self._probes.clear()
+        if self._probes:
+            self.target = self._probes.pop(0)
+        else:
+            self.target = self._best[0]
+            self._best = None
+            self._retry_at = now + CONN_RECHECK
+        self.reset_window()
+
+
 # ================= state-file claim registry =================
 # A paused/interrupted download must never be "adopted" by another download
 # that happens to start while its state JSON is still on disk.
 
 _claims_lock = threading.Lock()
 _claimed_states = set()
+_destination_lock = threading.Lock()
+_destinations = {}
 
 
 def _norm_path(path):
@@ -230,9 +331,8 @@ class Download:
     - File is split into BLOCK_SIZE blocks (dynamic scheduling: a worker
       that finishes a block immediately picks the next pending one, so a
       slow connection never holds a fixed region hostage).
-    - Connection count adapts: starts at 4, climbs the ladder
-      (4 -> 8 -> 16 -> 32) while sustained speed improves, backs off when
-      it does not. Never opens connections without measurable benefit.
+    - Connection count starts at 2 and adapts to measured throughput and
+      storage pressure without restarting the whole worker pool.
     - Strict Range validation: requires 206 + correct Content-Range and
       validates bytes received; falls back to single-stream when the
       server ignores ranges.
@@ -255,7 +355,6 @@ class Download:
         self.final_path = None
         self.total = None
         self.chunks = []            # list[Chunk]
-        self._chunk_order = []      # chunk indices in file order (for UI)
         self.state_path = None
         self.stop_flag = threading.Event()
         self._pause_event = threading.Event()
@@ -263,20 +362,19 @@ class Download:
         self.paused = False
         self.cancelled = False
         self.assemble_lock = threading.Lock()
-        self.thread = threading.Thread(target=self.run, daemon=True,
-                                       name=f"dl-{did}")
+        self.thread = threading.Thread(target=_run_in_background,
+                                        args=(self.run,), daemon=True,
+                                        name=f"dl-{did}")
 
         self._validator = None      # ETag or Last-Modified for If-Range
+        self._pacer = None
+        self._worker_error = None
         self._supports_range = False
-        self._conn_level = 0        # index into CONN_LADDER
-        self._active_conns = 0
         self._work = None           # queue of pending chunk indices
         self._work_lock = threading.Lock()
         self._save_lock = threading.Lock()
         self._completed = False
         self._last_save = 0.0
-        self._bytes_sample_base = 0
-        self._etag_seen = False
 
     # ---------- probing ----------
 
@@ -303,7 +401,7 @@ class Download:
             with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT) as r:
                 hdrs = r.headers
                 filename = parse_filename(hdrs.get("Content-Disposition", ""))
-                validator = hdrs.get("ETag") or hdrs.get("Last-Modified")
+                validator = _response_validator(hdrs)
                 if r.getcode() == 206:
                     m = re.match(r"bytes\s+\d+-\d+/(\d+)",
                                  hdrs.get("Content-Range", ""))
@@ -322,8 +420,7 @@ class Download:
             hdrs = r.headers
             filename = filename or parse_filename(
                 hdrs.get("Content-Disposition", ""))
-            validator = validator or hdrs.get("ETag") \
-                or hdrs.get("Last-Modified")
+            validator = validator or _response_validator(hdrs)
             size = hdrs.get("Content-Length", "")
             return (int(size) if size.isdigit() else None), \
                 self._supports_range, filename, validator
@@ -344,45 +441,13 @@ class Download:
                 log(f"[{self.did}] probe failed ({e!r}); "
                     f"no size info")
 
-            # Crash recovery: only the exact state file handed to us by the
-            # starter may be adopted. New downloads may adopt a saved state
-            # only when URL *and* size/filename clearly refer to the same
-            # file -- never "the first JSON in state/".
-            pending = (self._load_pending(self._resume_path)
-                       if self._resume_path else self._find_pending(cd_name))
+            if self.stop_flag.is_set():
+                return
+            self._prepare_files(cd_name, total, validator)
+            if self.stop_flag.is_set():
+                return
 
-            if pending and not self._resume_path and \
-                    self._pending_mismatch(pending, total, cd_name):
-                log(f"[{self.did}] ignoring unrelated saved state: "
-                    f"{os.path.basename(pending.get('file') or '?')}")
-                self._release_claim()
-                pending = None
-
-            if pending:
-                self.final_path = pending["file"]
-                self.state_path = pending["_path"]
-                if not self.total:
-                    self.total = total
-                self._load_chunks(pending)
-                self._save_state()
-                log(f"[{self.did}] resuming: "
-                    f"{os.path.basename(self.final_path)} "
-                    f"({self._chunks_done()}/{len(self.chunks)} blocks)")
-            else:
-                if total is None and not self._resume_path:
-                    raise OSError("nao foi possivel descobrir o tamanho "
-                                  "do arquivo")
-                filename = safe_name(
-                    cd_name or os.path.basename(urlparse(self.url).path))
-                if not os.path.splitext(filename)[1]:
-                    filename += ".bin"
-                self.final_path = unique_path(
-                    os.path.join(self.download_dir, filename))
-                self.state_path = os.path.join(self.state_dir,
-                                               f"{self.did}.json")
-                self._plan_chunks()
-                self._save_state()
-
+            self._pacer = disk_pacing.for_path(self.final_path)
             n_chunks = len(self.chunks)
             real_total = self.total or sum(c.size for c in self.chunks) or 0
             set_status(self.did, url=self.url, file=self.final_path,
@@ -405,21 +470,73 @@ class Download:
 
             if self.stop_flag.is_set():
                 return
+            self._save_state()
             self._pause_event.wait()
             self._assemble_loop()
         except Exception:
-            set_status(self.did, status="error")
-            log(f"[{self.did}] ERRO:\n{traceback.format_exc()}")
+            if not self.cancelled:
+                set_status(self.did, status="error")
+                log(f"[{self.did}] ERRO:\n{traceback.format_exc()}")
         finally:
             if not self._cleanup_started:
-                self._release_claim()
+                self._release_files()
+
+    def _prepare_files(self, cd_name, total, validator):
+        # Claim saved state and reserve the output name as one operation.
+        # Otherwise simultaneous downloads of the same filename can append
+        # unrelated bytes to the very same .part files.
+        with _destination_lock:
+            if self.stop_flag.is_set():
+                return
+            pending = (self._load_pending(self._resume_path)
+                       if self._resume_path else self._find_pending(cd_name))
+            if pending:
+                if _norm_path(pending["file"]) in _destinations:
+                    raise OSError("outro download ja esta usando esse destino")
+                self.final_path = pending["file"]
+                self.state_path = pending["_path"]
+                _destinations[_norm_path(self.final_path)] = self
+                saved_total = self._state_total(pending)
+                saved_validator = pending.get("validator")
+                self._load_chunks(pending)
+                if ((total is not None and saved_total is not None and total != saved_total)
+                        or (validator and saved_validator and validator != saved_validator)):
+                    raise _RemoteChanged("o arquivo remoto mudou desde o download anterior")
+                self._validator = saved_validator or validator
+            else:
+                if self._resume_path:
+                    raise OSError("estado salvo indisponivel para retomada")
+                if total is None:
+                    raise OSError("nao foi possivel descobrir o tamanho do arquivo")
+                filename = safe_name(cd_name or os.path.basename(urlparse(self.url).path))
+                if not os.path.splitext(filename)[1]:
+                    filename += ".bin"
+                reserved = set(_destinations)
+                for entry in os.listdir(self.download_dir):
+                    match = re.fullmatch(r"(.+?)(?:\.c\d+\.part|\.minidm\.tmp)", entry, re.I)
+                    if match:
+                        reserved.add(_norm_path(os.path.join(self.download_dir, match[1])))
+                self.final_path = unique_path(os.path.join(self.download_dir, filename), reserved)
+                _destinations[_norm_path(self.final_path)] = self
+                self.state_path = os.path.join(self.state_dir, f"{self.did}.json")
+                if not _claim_state(self.state_path):
+                    raise OSError("outro download ja esta usando esse estado")
+                self._claimed_path = self.state_path
+                self._plan_chunks()
+            self._save_state()
+
+    def _release_files(self):
+        with _destination_lock:
+            self._release_claim()
+            if self.final_path and _destinations.get(_norm_path(self.final_path)) is self:
+                del _destinations[_norm_path(self.final_path)]
 
     # ---------- dynamic block planning ----------
 
     def _plan_chunks(self):
         total = self.total or 0
         if not self._supports_range or not total:
-            self.chunks = [Chunk(0, 0, max(total - 1, 0))]
+            self.chunks = [Chunk(0, 0, total - 1)]
             self._rebuild_queue()
             return
         n_blocks = max(1, total // BLOCK_SIZE)
@@ -538,6 +655,9 @@ class Download:
             if not fn.endswith(".json"):
                 continue
             path = os.path.join(self.state_dir, fn)
+            with _claims_lock:
+                if _norm_path(path) in _claimed_states:
+                    continue
             st = self._read_state(path)
             if not st:
                 self._discard_state(path)
@@ -592,14 +712,18 @@ class Download:
         self.total = self.total or sum(c.size for c in self.chunks if c.end is not None) or None
         self._rebuild_queue()
 
-    def _save_state(self):
+    def _save_state(self, periodic=False):
         # A canceled download must never recreate its state JSON behind the
         # cleanup thread's back (that is what made canceled files resurrect
         # on the next launch).
         if self.cancelled or not self.state_path:
             return
+        if periodic and time.monotonic() - self._last_save < STATE_SAVE_EVERY:
+            return
         with self._save_lock:
             if self.cancelled:
+                return
+            if periodic and time.monotonic() - self._last_save < STATE_SAVE_EVERY:
                 return
             tmp_path = self.state_path + ".tmp"
             try:
@@ -614,21 +738,16 @@ class Download:
                         "chunks": [{"start": c.start, "end": c.end,
                                     "done": c.done} for c in self.chunks],
                         "headers": self.headers,
+                        "validator": self._validator,
                     }, f)
                     f.flush()
                 os.replace(tmp_path, self.state_path)
-                self._last_save = time.time()
+                self._last_save = time.monotonic()
             except OSError:
                 try:
                     os.remove(tmp_path)
                 except OSError:
                     pass
-
-    def _maybe_save(self, force=False):
-        if self.cancelled:
-            return
-        if force or time.time() - self._last_save >= STATE_SAVE_EVERY:
-            self._save_state()
 
     # ---------- chunk file helpers (UI-compatible naming) ----------
 
@@ -663,29 +782,46 @@ class Download:
             if self.stop_flag.is_set():
                 return
             try:
+                cur = os.path.getsize(part) if os.path.exists(part) else 0
+                c.done = cur
+                if self.total is not None and cur >= self.total:
+                    if cur == self.total:
+                        with open(part, "ab"):
+                            pass
+                        break
+                    with open(part, "wb"):
+                        pass
+                    cur = c.done = last_done = 0
                 req = _make_request(self.url, _headers_dict(
                     self.headers, range_start=cur,
-                    validator=self._validator if cur else None))
+                    validator=self._validator))
                 with urllib.request.urlopen(req, timeout=60) as r:
                     if r.getcode() == 206:
                         self._validate_range(r, cur, None)
-                    elif cur and r.getcode() == 200:
-                        with open(part, "wb"):
-                            pass
-                        cur = 0
-                        c.done = 0
-                        last_done = 0
-                    with open(part, "ab", buffering=CHUNK_SIZE) as f:
+                    elif r.getcode() == 200:
+                        self._check_validator(r)
+                        size = r.headers.get("Content-Length", "")
+                        if size.isdigit() and self.total is not None and int(size) != self.total:
+                            raise _RemoteChanged("tamanho da resposta mudou")
+                        if cur:
+                            with open(part, "wb"):
+                                pass
+                            cur = c.done = last_done = 0
+                    with open(part, "ab", buffering=0) as f:
                         while not self.stop_flag.is_set():
                             if not self._pause_event.wait(timeout=1.0):
                                 continue
                             buf = r.read(CHUNK_SIZE)
                             if not buf:
                                 break
-                            f.write(buf)
+                            if self.total is not None and cur + len(buf) > self.total:
+                                raise _RemoteChanged("resposta maior que o tamanho esperado")
+                            if not self._pacer.allow(len(buf), self.stop_flag):
+                                return
+                            _write_bytes(f, buf)
                             cur += len(buf)
                             c.done = cur
-                            self._maybe_save()
+                            self._save_state(periodic=True)
                             now = time.monotonic()
                             elapsed = now - last_report
                             if elapsed >= 0.5 and not self.stop_flag.is_set():
@@ -696,7 +832,10 @@ class Download:
                                     set_status(self.did, done_bytes=cur, speed=speed,
                                                status="downloading")
                                 last_report, last_done = now, cur
-                if self.total is None or cur >= (self.total or 0):
+                if self.total is None:
+                    self.total = cur
+                    c.end = cur - 1
+                if cur == self.total:
                     break
             except _RangeIgnored:
                 # range silently ignored mid-stream: restart single stream
@@ -712,8 +851,7 @@ class Download:
                     set_status(self.did, status="reconnecting", speed=0)
                 log(f"[{self.did}] stream dropped ({e!r}); "
                     f"resuming em {RETRY_DELAY:.0f}s de {cur:,} bytes")
-                time.sleep(RETRY_DELAY)
-        self._save_state()
+                self.stop_flag.wait(RETRY_DELAY)
 
     # ---------- adaptive multi-connection phase ----------
 
@@ -742,135 +880,76 @@ class Download:
         log(f"[{self.did}] fallback: conexao unica a partir de "
             f"{keep/1e6:.1f} MB")
 
-    def _acquire_conns(self, want):
-        """Wait until the global governor grants at least one connection.
-
-        Before, a third simultaneous download could be granted 0 connections
-        and then spin forever in the final rung with no worker at all.
-        """
-        while not self.stop_flag.is_set():
-            grant = _governor.acquire(want)
-            if grant > 0:
-                return grant
-            time.sleep(1.0)
-        return 0
-
     def _adaptive_phase(self):
-        # small files: no time for the ladder; use a solid fixed value
-        if self.total and self.total < ADAPTIVE_MIN_SIZE:
-            log(f"[{self.did}] small file ({self.total/1e9:.2f} GB): "
-                f"fixed 16 connections")
-            grant = self._acquire_conns(16)
-            if not grant:
-                return
-            self._run_workers(min(grant, 16), final=True)
-            _governor.release(grant)
-            return
-        level = 0
-        prev_speed = None
-        while not self.stop_flag.is_set():
-            n = CONN_LADDER[level]
-            grant = self._acquire_conns(max(n, GOV_MIN_PER_DL))
-            if not grant:
-                return
-            workers = min(grant, n)
-            log(f"[{self.did}] testing {workers} connections "
-                f"(rung {level + 1}/{len(CONN_LADDER)})")
-            speed = self._run_workers(workers)
-            _governor.release(grant)
-            if self.stop_flag.is_set() or self._range_lost:
-                return
-            if speed is None:
-                break  # download finished during this rung
-            log(f"[{self.did}] {workers} conns -> "
-                f"{speed/1e6:.1f} MB/s sustentado")
-            if prev_speed is None:
-                if workers < CONN_LADDER[-1]:
-                    level += 1              # first rung done; test the next
-                    prev_speed = speed
-                    continue
-            else:
-                gain = speed / max(prev_speed, 1)
-                if gain >= CONN_GAIN and workers < CONN_LADDER[-1]:
-                    level += 1          # climbing is paying off
-                    prev_speed = speed
-                    continue
-                if gain < CONN_DROP:
-                    # More connections made it slower. Go straight back to
-                    # the level that was better and finish there. (The old
-                    # code re-tested levels forever: 16 -> 32 -> 16 -> 32...)
-                    level = max(0, level - 1)
-            # current level is the sweet spot; run it to completion
-            n = CONN_LADDER[level]
-            log(f"[{self.did}] sweet spot: {n} connections")
-            grant = self._acquire_conns(max(n, GOV_MIN_PER_DL))
-            if not grant:
-                return
-            self._run_workers(min(grant, n), final=True)
-            _governor.release(grant)
-            break
-
-    def _run_workers(self, n_workers, final=False):
-        """Spawn n workers that pull blocks from the queue. Returns the
-        sustained aggregate speed for this rung (None if finished)."""
-        rung_stop = threading.Event()   # stops THIS rung without stopping
-        threads = []                    # the whole download
-        for w in range(n_workers):
-            t = threading.Thread(target=self._worker, args=(rung_stop,),
-                                 daemon=True,
-                                 name=f"dl-{self.did}-w{w}")
-            t.start()
-            threads.append(t)
-        self._active_conns = n_workers
-
+        tuner = ConnectionTuner()
+        workers = []
         base_done = self._bytes_done()
-        base_time = time.time()
-        samples = []
-        finished = False
-        while not self.stop_flag.is_set():
-            time.sleep(CONN_WINDOW)
-            if self.stop_flag.is_set():
+        base_time = time.monotonic()
+        total = self.total or sum(c.size for c in self.chunks)
+        try:
+            while not (self.stop_flag.is_set() or self._range_lost):
+                self._resize_workers(workers, tuner.target)
+                if self._worker_error:
+                    raise self._worker_error
+                if not workers and self._all_work_done():
+                    break
+                if self.stop_flag.wait(CONN_WINDOW) or self._range_lost:
+                    break
+                done = self._bytes_done()
+                now = time.monotonic()
+                speed = max(0, done - base_done) / max(now - base_time, 1e-6)
+                base_done, base_time = done, now
+                progress = dict(done_bytes=done, speed=0 if self.paused else speed,
+                                parts_done=self._chunks_done(), total=total,
+                                parts_detail=self._parts_detail())
+                if not self.paused and speed > 0:
+                    progress["status"] = "downloading"
+                set_status(self.did, **progress)
+                if self.paused or self._all_work_done():
+                    tuner.reset_window()
+                    continue
+                congested = self._pacer.congested()
+                active = sum(thread.is_alive() for thread, _ in workers)
+                old_target = tuner.target
+                tuner.observe(now, speed, active, congested, (total - done) / max(speed, 1))
+                if tuner.target != old_target:
+                    reason = "pressao no disco" if congested else "ajuste de velocidade"
+                    log(f"[{self.did}] {old_target} -> {tuner.target} conexoes "
+                        f"({reason}, {speed / (1 << 20):.1f} MiB/s)")
+        finally:
+            for _, retire in workers:
+                retire.set()
+            for thread, _ in workers:
+                thread.join()
+        if self._worker_error and not self.stop_flag.is_set():
+            raise self._worker_error
+
+    def _resize_workers(self, workers, target):
+        workers[:] = [(thread, retire) for thread, retire in workers if thread.is_alive()]
+        active = [retire for _, retire in workers if not retire.is_set()]
+        for retire in active[target:]:
+            retire.set()
+        while (len(workers) < target and not self.paused and not self._range_lost
+               and not self.stop_flag.is_set() and not self._all_work_done()):
+            if not _governor.acquire(1):
                 break
-            done = self._bytes_done()
-            dt = max(time.time() - base_time, 1e-6)
-            spd = (done - base_done) / dt
-            samples.append(spd)
-            # live status (speed smoothing handled by set_status consumer)
-            smooth = spd
-            parts_done = self._chunks_done()
-            progress = dict(done_bytes=done, speed=0 if self.paused else smooth,
-                            parts_done=parts_done, total=self.total or 0,
-                            parts_detail=self._parts_detail())
-            if not self.paused and spd > 0:
-                progress["status"] = "downloading"
-            set_status(self.did, **progress)
-            if self._all_work_done() and not any(t.is_alive() for t in threads):
-                finished = True
-                break
-            if self._range_lost:
-                rung_stop.set()
-                for t in threads:
-                    t.join(timeout=RETRY_DELAY + 2.0)
-                return None
-            if not final and len(samples) >= CONN_ROUNDS:
-                # Stop this rung before starting the next one. The old code
-                # kept every old rung alive in the background, so 4+8+16+32
-                # connections could all run at once (and the governor was
-                # released while those threads were still downloading).
-                rung_stop.set()
-                for t in threads:
-                    t.join(timeout=2.0)
-                sustained = sorted(samples)[len(samples) // 2]  # median
-                return sustained
-        # final rung: wait for every worker to actually finish
-        rung_stop.set()
-        for t in threads:
-            t.join()
-        if finished:
-            return None  # nothing left to download; caller must stop the ladder
-        return None if final else (self._bytes_done() -
-                                   base_done) / max(time.time() - base_time,
-                                                    1e-6)
+            retire = threading.Event()
+            thread = threading.Thread(target=_run_in_background, daemon=True,
+                                      args=(self._worker_slot, retire), name=f"dl-{self.did}-worker")
+            try:
+                thread.start()
+            except Exception:
+                _governor.release(1)
+                raise
+            workers.append((thread, retire))
+
+    def _worker_slot(self, retire):
+        try:
+            self._worker(retire)
+        except Exception as error:
+            self._worker_error = error
+        finally:
+            _governor.release(1)
 
     def _all_work_done(self):
         with self._work_lock:
@@ -882,12 +961,14 @@ class Download:
                 return self._work.pop(0)
         return None
 
-    def _worker(self, rung_stop=None):
-        while not self.stop_flag.is_set() and \
-                not (rung_stop and rung_stop.is_set()):
-            self._pause_event.wait()
-            if self.stop_flag.is_set():
-                return
+    def _wait_for_worker(self, rung_stop):
+        while not (self.stop_flag.is_set() or rung_stop.is_set()):
+            if self._pause_event.wait(timeout=0.25):
+                return not (self.stop_flag.is_set() or rung_stop.is_set())
+        return False
+
+    def _worker(self, rung_stop):
+        while self._wait_for_worker(rung_stop):
             idx = self._next_block()
             if idx is None:
                 return  # queue empty: other workers finish their own blocks
@@ -895,21 +976,15 @@ class Download:
             self._download_block(c, rung_stop)
             # This rung was stopped mid-block: put the block back so the
             # next rung finishes it from the exact byte saved on disk.
-            if rung_stop and rung_stop.is_set() and not c.complete:
+            if rung_stop.is_set() and not c.complete:
                 with self._work_lock:
                     if idx not in self._work:
                         self._work.insert(0, idx)
 
-    def _download_block(self, c, rung_stop=None):
+    def _download_block(self, c, rung_stop):
         part = self._chunk_file(c.index)
         fails = 0
-        while not self.stop_flag.is_set() and not c.complete and \
-                not (rung_stop and rung_stop.is_set()):
-            self._pause_event.wait()
-            if self.stop_flag.is_set():
-                return
-            if rung_stop and rung_stop.is_set():
-                return
+        while not c.complete and self._wait_for_worker(rung_stop):
             # offset sempre do tamanho REAL em disco: se o processo caiu
             # entre a escrita no arquivo e o save do done, confiar em
             # c.done duplicaria bytes no append (corrupcao silenciosa)
@@ -922,35 +997,27 @@ class Download:
                 with open(part, "wb"):
                     pass
                 cur = 0
-            if cur != c.done:
-                c.done = cur
-                self._maybe_save(force=True)
+            c.done = cur
+            if c.complete:
+                return
             try:
                 req = _make_request(self.url, _headers_dict(
                     self.headers,
                     range_start=c.start + cur,
                     range_end=c.end,
-                    validator=self._validator if cur else None))
+                    validator=self._validator))
                 with urllib.request.urlopen(req, timeout=60) as r:
                     self._validate_range(r, c.start + cur, c.end)
-                    with open(part, "ab", buffering=CHUNK_SIZE) as f:
-                        while not self.stop_flag.is_set():
-                            if rung_stop and rung_stop.is_set():
-                                break
-                            if not self._pause_event.wait(timeout=1.0):
-                                continue
+                    with open(part, "ab", buffering=0) as f:
+                        while c.remaining and self._wait_for_worker(rung_stop):
                             buf = r.read(min(CHUNK_SIZE, c.remaining))
                             if not buf:
                                 break
-                            f.write(buf)
+                            if not self._pacer.allow(len(buf), self.stop_flag, rung_stop):
+                                return
+                            _write_bytes(f, buf)
                             c.done += len(buf)
-                            self._maybe_save()
-                if c.complete:
-                    self._maybe_save(force=True)
-                    return
-                if rung_stop and rung_stop.is_set():
-                    self._maybe_save(force=True)
-                    return
+                            self._save_state(periodic=True)
                 # stream ended early but block incomplete -> loop retries
             except _RangeIgnored:
                 # The server started ignoring Range mid-download. Without
@@ -962,13 +1029,12 @@ class Download:
                 log(f"[{self.did}] servidor parou de aceitar Range "
                     f"(bloco {c.index}); voltando para conexao unica")
                 self._range_lost = True
-                if rung_stop:
-                    rung_stop.set()
+                rung_stop.set()
                 return
             except urllib.error.HTTPError as e:
                 if self.stop_flag.is_set():
                     return
-                if rung_stop and rung_stop.is_set():
+                if rung_stop.is_set():
                     return
                 fails += 1
                 if e.code in (403, 410, 419, 429) and fails % 3 == 0:
@@ -979,26 +1045,34 @@ class Download:
                         log(f"[{self.did}] URL refreshed after {e.code}")
                 if not self.paused:
                     set_status(self.did, status="reconnecting")
-                time.sleep(RETRY_DELAY)
+                rung_stop.wait(RETRY_DELAY)
             except _HTTP_ERRORS as e:
                 if self.stop_flag.is_set():
                     return
-                if rung_stop and rung_stop.is_set():
+                if rung_stop.is_set():
                     return
                 fails += 1
                 if not self.paused:
                     set_status(self.did, status="reconnecting")
                 log(f"[{self.did}] block {c.index} dropped ({e!r}); "
                     f"resuming em {RETRY_DELAY:.0f}s de {c.done:,} bytes")
-                time.sleep(RETRY_DELAY)
+                rung_stop.wait(RETRY_DELAY)
 
     # ---------- strict range validation ----------
+
+    def _check_validator(self, resp):
+        if self._validator:
+            header = "ETag" if self._validator.startswith('"') else "Last-Modified"
+            validator = resp.headers.get(header)
+            if validator and validator != self._validator:
+                raise _RemoteChanged("o servidor retornou outra versao do arquivo")
 
     def _validate_range(self, resp, want_start, want_end):
         """Raise if the response is not a valid partial content for the
         requested range."""
         code = resp.getcode()
-        if code == 200 and want_start:
+        self._check_validator(resp)
+        if code == 200 and (want_start or want_end is not None):
             raise _RangeIgnored()
         if code == 206:
             cr = resp.headers.get("Content-Range", "")
@@ -1012,8 +1086,11 @@ class Download:
             if want_end is not None and int(got_end) != want_end:
                 raise OSError(f"Content-Range fim errado: pedi "
                               f"{want_end}, veio {got_end}")
-            if total != "*" and self.total is None:
-                self.total = int(total)
+            if total != "*":
+                if self.total is not None and self.total != int(total):
+                    raise _RemoteChanged("tamanho da resposta parcial mudou")
+                if self.total is None:
+                    self.total = int(total)
 
     # ---------- final assembly ----------
 
@@ -1024,11 +1101,11 @@ class Download:
                     break
                 # blocks not ready yet (a worker may still be retrying);
                 # wait and re-check
-                time.sleep(2.0)
+                self.stop_flag.wait(2.0)
             except _HTTP_ERRORS as e:
                 log(f"[{self.did}] assemble failed ({e!r}); tentando "
                     f"de novo em {RETRY_DELAY:.0f}s")
-                time.sleep(RETRY_DELAY)
+                self.stop_flag.wait(RETRY_DELAY)
 
     def _assemble(self):
         """Try to assemble; return True when the final file is ready."""
@@ -1060,27 +1137,33 @@ class Download:
             if len(self.chunks) == 1:
                 # No merge needed. Keep the part in place until the final rename.
                 tmp = self._chunk_file(0)
+                with open(tmp, "r+b") as part:
+                    os.fsync(part.fileno())
             else:
-                # 4MB buffer measured fastest; keep ONE fsync for durability
                 written = 0
                 last_report = 0
                 report_step = max(8 << 20, total_bytes // 100)  # ~1% updates
-                with open(tmp, "wb", buffering=4 << 20) as out:
+                with open(tmp, "wb", buffering=0) as out:
                     for c in self.chunks:
-                        if self.cancelled or self.stop_flag.is_set():
+                        if self.stop_flag.is_set():
                             break
-                        with open(self._chunk_file(c.index), "rb", buffering=4 << 20) as f:
-                            while not self.stop_flag.is_set():
-                                b = f.read(4 << 20)
-                                if not b:
+                        remaining = c.size
+                        with open(self._chunk_file(c.index), "rb", buffering=0) as f:
+                            while remaining and not self.stop_flag.is_set():
+                                self._pause_event.wait()
+                                size = min(CHUNK_SIZE, remaining)
+                                if not self._pacer.allow(2 * size, self.stop_flag):
                                     break
-                                out.write(b)
-                                written += len(b)
+                                data = f.read(size)
+                                if len(data) != size:
+                                    raise OSError(f"bloco {c.index} mudou durante a montagem")
+                                _write_bytes(out, data)
+                                remaining -= size
+                                written += size
                                 if written - last_report >= report_step:
                                     last_report = written
                                     percent = min(written / total_bytes * 100, 99.0)
                                     set_status(self.did, assemble_percent=percent)
-                    out.flush()
                     if not (self.cancelled or self.stop_flag.is_set()):
                         os.fsync(out.fileno())
                 if self.cancelled or self.stop_flag.is_set():
@@ -1123,6 +1206,7 @@ class Download:
 
     def stop(self):
         self.stop_flag.set()
+        self._pause_event.set()
 
     def pause(self):
         if self.paused:
@@ -1144,8 +1228,9 @@ class Download:
         # Set this BEFORE stopping: a worker finishing at the same time must
         # not be able to re-save the state file after the cleanup deletes it.
         with self._save_lock:
-            if self._completed:
+            if self._completed or self.cancelled:
                 return
+            self._cleanup_started = remove_files
             self.cancelled = True
             self.stop_flag.set()
         self.paused = False
@@ -1153,22 +1238,21 @@ class Download:
         set_status(self.did, status="cancelled", speed=0)
         log(f"[{self.did}] cancelled")
         if remove_files:
-            self._cleanup_started = True
             threading.Thread(target=self._cleanup, daemon=True).start()
-        else:
-            self._release_claim()
 
     def _cleanup(self):
         # Delete the state JSON FIRST (immediately, not after a 2s sleep),
         # so even if a part file is still locked the canceled download can
         # never be auto-resumed on the next launch.
+        with _destination_lock:
+            can_remove = True
+            if self.final_path:
+                key = _norm_path(self.final_path)
+                owner = _destinations.setdefault(key, self)
+                can_remove = owner is self
         paths = []
-        if self.state_path:
+        if can_remove and self.state_path:
             paths += [self.state_path, self.state_path + ".tmp"]
-        if self.final_path:
-            paths.append(self.final_path + ".minidm.tmp")
-        for c in self.chunks:
-            paths.append(self._chunk_file(c.index))
 
         def _try_remove(p):
             try:
@@ -1179,6 +1263,17 @@ class Download:
             except OSError:
                 return False
 
+        for path in paths:
+            _try_remove(path)
+        # Workers may still hold open part files or be finishing a read.
+        # Wait before enumerating them so cancellation cannot leave new parts.
+        if self.thread.is_alive():
+            self.thread.join()
+        if can_remove and self.state_path:
+            paths += [self.state_path, self.state_path + ".tmp"]
+        if can_remove and self.final_path:
+            paths.append(self.final_path + ".minidm.tmp")
+            paths.extend(self._chunk_file(c.index) for c in self.chunks)
         remaining = [p for p in dict.fromkeys(paths) if os.path.exists(p)]
         deadline = time.time() + 60.0
         while remaining and time.time() < deadline:
@@ -1199,7 +1294,7 @@ class Download:
         except Exception:
             with _lock:
                 _status.pop(self.did, None)
-        self._release_claim()
+        self._release_files()
 
 
 # helpers that must exist at module scope (used by Download)
